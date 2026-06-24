@@ -69,6 +69,11 @@ impl StealthHttpClient {
     }
 
     pub async fn fetch(&self, url: &Url) -> Result<Response, ObscuraNetError> {
+        // Same SSRF guards as the plain client: scheme allow-list, literal-IP block, and a
+        // resolved-IP check (the stealth client previously performed NONE of these).
+        crate::client::validate_url(url)?;
+        crate::client::validate_resolved_host(url).await?;
+
         let mut current_url = url.clone();
         let mut redirects = Vec::new();
 
@@ -85,7 +90,7 @@ impl StealthHttpClient {
             }
 
             self.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let resp = req.send().await.map_err(|e| {
+            let mut resp = req.send().await.map_err(|e| {
                 self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 ObscuraNetError::Network(format!("{}: {} (source: {:?})", current_url, e, e.source()))
             })?;
@@ -113,15 +118,36 @@ impl StealthHttpClient {
                     let next_url = current_url.join(location_str).map_err(|e| {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
+                    crate::client::validate_url(&next_url)?;
+                    crate::client::validate_resolved_host(&next_url).await?;
                     redirects.push(current_url.clone());
                     current_url = next_url;
                     continue;
                 }
             }
 
-            let body = resp.bytes().await.map_err(|e| {
+            if let Some(len) = resp.content_length() {
+                if len > crate::client::MAX_BODY_BYTES as u64 {
+                    return Err(ObscuraNetError::Network(format!(
+                        "Response body too large: {} bytes (cap {} bytes)",
+                        len,
+                        crate::client::MAX_BODY_BYTES
+                    )));
+                }
+            }
+            // Stream with a hard cap (guards against decompression bombs / unbounded bodies).
+            let mut body: Vec<u8> = Vec::new();
+            while let Some(chunk) = resp.chunk().await.map_err(|e| {
                 ObscuraNetError::Network(format!("Failed to read body: {}", e))
-            })?.to_vec();
+            })? {
+                if body.len() + chunk.len() > crate::client::MAX_BODY_BYTES {
+                    return Err(ObscuraNetError::Network(format!(
+                        "Response body exceeded {} byte cap",
+                        crate::client::MAX_BODY_BYTES
+                    )));
+                }
+                body.extend_from_slice(&chunk);
+            }
 
             return Ok(Response {
                 url: current_url,

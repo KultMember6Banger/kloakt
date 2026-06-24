@@ -496,20 +496,26 @@ impl DomTree {
     }
 
     fn import_node_from(&self, parent_id: NodeId, source: &DomTree, source_node_id: NodeId) {
-        let node_data = {
-            let source_inner = source.inner.borrow();
-            match source_inner.nodes.get(source_node_id.index()) {
-                Some(Some(node)) => node.data.clone(),
-                _ => return,
+        // Iterative deep-copy via an explicit (dest_parent, source_node) stack so a
+        // deeply-nested source tree cannot overflow the call stack.
+        let mut stack = vec![(parent_id, source_node_id)];
+        while let Some((dest_parent, src_id)) = stack.pop() {
+            let node_data = {
+                let source_inner = source.inner.borrow();
+                match source_inner.nodes.get(src_id.index()) {
+                    Some(Some(node)) => node.data.clone(),
+                    _ => continue,
+                }
+            };
+
+            let new_id = self.new_node(node_data);
+            self.append_child(dest_parent, new_id);
+
+            // Push source children in reverse so they pop in document order and are
+            // appended to `new_id` in the original order.
+            for child_id in source.children(src_id).into_iter().rev() {
+                stack.push((new_id, child_id));
             }
-        };
-
-        let new_id = self.new_node(node_data);
-        self.append_child(parent_id, new_id);
-
-        let children = source.children(source_node_id);
-        for child_id in children {
-            self.import_node_from(new_id, source, child_id);
         }
     }
 
@@ -533,16 +539,26 @@ impl DomTree {
 }
 
 fn collect_text_inner(inner: &DomTreeInner, node_id: NodeId, buf: &mut String) {
-    if let Some(Some(node)) = inner.nodes.get(node_id.index()) {
-        match &node.data {
-            NodeData::Text { contents } => buf.push_str(contents),
-            _ => {
-                let mut child = node.first_child;
-                while let Some(child_id) = child {
-                    collect_text_inner(inner, child_id, buf);
-                    child = inner.nodes.get(child_id.index())
-                        .and_then(|n| n.as_ref())
-                        .and_then(|n| n.next_sibling);
+    // Iterative pre-order walk via an explicit stack so deeply-nested markup cannot
+    // overflow the call stack. Text is appended in document order.
+    let mut stack = vec![node_id];
+    while let Some(id) = stack.pop() {
+        if let Some(Some(node)) = inner.nodes.get(id.index()) {
+            match &node.data {
+                NodeData::Text { contents } => buf.push_str(contents),
+                _ => {
+                    // Collect children, then push in reverse so they pop in order.
+                    let mut children = Vec::new();
+                    let mut child = node.first_child;
+                    while let Some(child_id) = child {
+                        children.push(child_id);
+                        child = inner.nodes.get(child_id.index())
+                            .and_then(|n| n.as_ref())
+                            .and_then(|n| n.next_sibling);
+                    }
+                    for child_id in children.into_iter().rev() {
+                        stack.push(child_id);
+                    }
                 }
             }
         }

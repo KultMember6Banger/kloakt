@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -64,94 +64,124 @@ pub enum ResourceType {
 pub type RequestCallback = Arc<dyn Fn(&RequestInfo) + Send + Sync>;
 pub type ResponseCallback = Arc<dyn Fn(&RequestInfo, &Response) + Send + Sync>;
 
-fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
+/// Maximum response body size (post-decompression) we will buffer. Guards against
+/// unbounded downloads and gzip/brotli decompression bombs.
+pub(crate) const MAX_BODY_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
+
+pub(crate) fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
     let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" && scheme != "file" {
+    // Only http/https. `file://` is intentionally NOT allowed: this client serves URLs
+    // that may originate from untrusted pages/agents, and `file://` would be arbitrary
+    // local-file read.
+    if scheme != "http" && scheme != "https" {
         return Err(ObscuraNetError::Network(format!(
-            "Forbidden URL scheme '{}' - only http, https, and file are allowed",
+            "Forbidden URL scheme '{}' - only http and https are allowed",
             scheme
         )));
     }
 
-    if scheme == "file" {
-        return Ok(());
-    }
-
-    if let Some(host) = url.host() {
-        match host {
-            url::Host::Ipv4(ip) => {
-                if ip.is_loopback()
-                    || ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_broadcast()
-                    || ip.is_documentation()
-                {
-                    return Err(ObscuraNetError::Network(format!(
-                        "Access to private/internal IP address {} is not allowed",
-                        ip
-                    )));
-                }
-            }
-            url::Host::Ipv6(ip) => {
-                if ip.is_loopback() || ip.is_unicast_link_local() {
-                    return Err(ObscuraNetError::Network(format!(
-                        "Access to private/internal IPv6 address {} is not allowed",
-                        ip
-                    )));
-                }
-            }
-            url::Host::Domain(domain) => {
-                let lower_domain = domain.to_lowercase();
-                if lower_domain == "localhost"
-                    || lower_domain.ends_with(".localhost")
-                    || lower_domain == "127.0.0.1"
-                    || lower_domain == "::1"
-                {
-                    return Err(ObscuraNetError::Network(format!(
-                        "Access to localhost domain '{}' is not allowed",
-                        domain
-                    )));
-                }
+    // Reject literal internal/reserved IP addresses up front. Domain hosts are additionally
+    // checked against their *resolved* IPs in `validate_resolved_host` before connecting.
+    match url.host() {
+        Some(url::Host::Ipv4(ip)) => {
+            if is_forbidden_ipv4(ip) {
+                return Err(ObscuraNetError::Network(format!(
+                    "Access to private/internal IP address {} is not allowed",
+                    ip
+                )));
             }
         }
+        Some(url::Host::Ipv6(ip)) => {
+            if is_forbidden_ipv6(ip) {
+                return Err(ObscuraNetError::Network(format!(
+                    "Access to private/internal IPv6 address {} is not allowed",
+                    ip
+                )));
+            }
+        }
+        Some(url::Host::Domain(domain)) => {
+            let lower_domain = domain.to_lowercase();
+            if lower_domain == "localhost" || lower_domain.ends_with(".localhost") {
+                return Err(ObscuraNetError::Network(format!(
+                    "Access to localhost domain '{}' is not allowed",
+                    domain
+                )));
+            }
+        }
+        None => {}
     }
 
     Ok(())
 }
 
-async fn fetch_file_url(url: &Url) -> Result<Response, ObscuraNetError> {
-    let path = url
-        .to_file_path()
-        .map_err(|_| ObscuraNetError::Network("Invalid file URL".to_string()))?;
-    let body = tokio::fs::read(&path)
-        .await
-        .map_err(|e| ObscuraNetError::Network(format!("Failed to read file: {}", e)))?;
-
-    let mut headers = HashMap::new();
-    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-        let ct = match ext.to_lowercase().as_str() {
-            "html" | "htm" => "text/html",
-            "css" => "text/css",
-            "js" | "mjs" => "application/javascript",
-            "json" => "application/json",
-            "png" => "image/png",
-            "jpg" | "jpeg" => "image/jpeg",
-            "gif" => "image/gif",
-            "svg" => "image/svg+xml",
-            "webp" => "image/webp",
-            "ico" => "image/x-icon",
-            _ => "application/octet-stream",
-        };
-        headers.insert("content-type".to_string(), ct.to_string());
+/// True if an IP is loopback/private/link-local/reserved and must never be reached by a
+/// page- or agent-supplied URL (SSRF guard). Covers the cloud-metadata endpoint
+/// (169.254.169.254 is link-local), CGNAT, the 0.0.0.0/8 "this network" block, IPv4-mapped
+/// IPv6, and IPv6 unique-local.
+fn is_forbidden_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_ipv4(v4),
+        IpAddr::V6(v6) => is_forbidden_ipv6(v6),
     }
+}
 
-    Ok(Response {
-        url: url.clone(),
-        status: 200,
-        headers,
-        body,
-        redirected_from: Vec::new(),
-    })
+fn is_forbidden_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    ip.is_loopback()                              // 127.0.0.0/8
+        || ip.is_private()                        // 10/8, 172.16/12, 192.168/16
+        || ip.is_link_local()                     // 169.254/16 (incl. 169.254.169.254 metadata)
+        || ip.is_broadcast()
+        || ip.is_documentation()
+        || ip.is_unspecified()                    // 0.0.0.0
+        || o[0] == 0                              // 0.0.0.0/8 "this network"
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)   // 100.64.0.0/10 CGNAT
+}
+
+fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
+    // Unwrap IPv4-mapped addresses (::ffff:a.b.c.d) and apply the v4 rules.
+    if let Some(mapped) = ip.to_ipv4_mapped() {
+        return is_forbidden_ipv4(mapped);
+    }
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_unicast_link_local()
+        || (ip.segments()[0] & 0xfe00) == 0xfc00  // fc00::/7 unique-local
+}
+
+/// Resolve a domain host and reject if ANY resolved address is internal. Blocks
+/// "evil.com -> 169.254.169.254 / 10.x" SSRF that a string-only host check misses.
+///
+/// NOTE: a determined attacker can still DNS-rebind between this check and reqwest's own
+/// resolution at connect time (TOCTOU). Fully closing that requires a custom connection-time
+/// resolver/connector; this check covers the common, non-adversarial-DNS case.
+pub(crate) async fn validate_resolved_host(url: &Url) -> Result<(), ObscuraNetError> {
+    if let Some(url::Host::Domain(host)) = url.host() {
+        let host_owned = host.to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let mut resolved_any = false;
+        let addrs = tokio::net::lookup_host((host_owned.as_str(), port))
+            .await
+            .map_err(|e| {
+                ObscuraNetError::Network(format!("DNS resolution failed for {}: {}", host_owned, e))
+            })?;
+        for addr in addrs {
+            resolved_any = true;
+            if is_forbidden_ip(addr.ip()) {
+                return Err(ObscuraNetError::Network(format!(
+                    "Host '{}' resolves to forbidden internal address {}",
+                    host_owned,
+                    addr.ip()
+                )));
+            }
+        }
+        if !resolved_any {
+            return Err(ObscuraNetError::Network(format!(
+                "Host '{}' did not resolve to any address",
+                host_owned
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub struct ObscuraHttpClient {
@@ -200,6 +230,7 @@ impl ObscuraHttpClient {
             let mut builder = Client::builder()
                 .redirect(Policy::none())
                 .timeout(Duration::from_secs(30))
+                .connect_timeout(Duration::from_secs(10))
                 .danger_accept_invalid_certs(false)
 ;
 
@@ -228,10 +259,7 @@ impl ObscuraHttpClient {
         initial_body: Option<Vec<u8>>,
     ) -> Result<Response, ObscuraNetError> {
         validate_url(url)?;
-
-        if url.scheme() == "file" {
-            return fetch_file_url(url).await;
-        }
+        validate_resolved_host(url).await?;
 
         let mut method = initial_method;
         let mut body = initial_body;
@@ -358,7 +386,7 @@ impl ObscuraHttpClient {
             }
 
             self.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let resp = req_builder.send().await.map_err(|e| {
+            let mut resp = req_builder.send().await.map_err(|e| {
                 self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 ObscuraNetError::Network(format!("{}: {}", current_url, e))
             })?;
@@ -387,6 +415,7 @@ impl ObscuraHttpClient {
                         ObscuraNetError::Network(format!("Invalid redirect URL: {}", e))
                     })?;
                     validate_url(&next_url)?;
+                    validate_resolved_host(&next_url).await?;
                     redirects.push(current_url.clone());
                     current_url = next_url;
                     if status == reqwest::StatusCode::MOVED_PERMANENTLY
@@ -400,9 +429,34 @@ impl ObscuraHttpClient {
                 }
             }
 
-            let body_bytes = resp.bytes().await.map_err(|e| {
-                ObscuraNetError::Network(format!("Failed to read body: {}", e))
-            })?.to_vec();
+            // Reject early if the declared length already exceeds the cap.
+            if let Some(len) = resp.content_length() {
+                if len > MAX_BODY_BYTES as u64 {
+                    return Err(ObscuraNetError::Network(format!(
+                        "Response body too large: {} bytes (cap {} bytes)",
+                        len, MAX_BODY_BYTES
+                    )));
+                }
+            }
+            // Stream the (decompressed) body and enforce the cap as we go, so a
+            // gzip/brotli bomb or a chunked response with no Content-Length can't OOM us.
+            let mut body_bytes: Vec<u8> = Vec::new();
+            loop {
+                match resp.chunk().await.map_err(|e| {
+                    ObscuraNetError::Network(format!("Failed to read body: {}", e))
+                })? {
+                    Some(chunk) => {
+                        if body_bytes.len() + chunk.len() > MAX_BODY_BYTES {
+                            return Err(ObscuraNetError::Network(format!(
+                                "Response body exceeded {} byte cap",
+                                MAX_BODY_BYTES
+                            )));
+                        }
+                        body_bytes.extend_from_slice(&chunk);
+                    }
+                    None => break,
+                }
+            }
 
             let response = Response {
                 url: current_url,

@@ -697,7 +697,8 @@ async fn run_parallel_scrape(
             "total_urls": total,
             "concurrency": concurrency,
             "total_time_ms": total_time.as_millis(),
-            "avg_time_ms": total_time.as_millis() as f64 / total as f64,
+            // Guard against division by zero (empty URL list) — NaN is not serializable as JSON.
+            "avg_time_ms": if total > 0 { total_time.as_millis() as f64 / total as f64 } else { 0.0 },
             "results": results,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -868,9 +869,17 @@ async fn run_extract(
 
     if let Some(cap) = max_chars {
         if cap > 0 && content.len() > cap {
-            let truncated = &content[..content.floor_char_boundary(cap)];
-            let last_break = truncated.rfind('\n').unwrap_or(cap);
-            content = format!("{}\n\n[...truncated at {} chars]", &content[..last_break], last_break);
+            // Find a safe UTF-8 boundary at or below `cap`. (str::floor_char_boundary
+            // is only stable on Rust 1.93+, so walk back manually for portability.)
+            let mut end = cap.min(content.len());
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = &content[..end];
+            // Prefer cutting at the last newline; otherwise use the safe boundary.
+            // Both are guaranteed char boundaries, so the final slice cannot panic.
+            let cut = truncated.rfind('\n').unwrap_or(end);
+            content = format!("{}\n\n[...truncated at {} bytes]", &content[..cut], cut);
         }
     }
 
