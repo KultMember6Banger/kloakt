@@ -132,7 +132,12 @@ async fn cdp_processor(
                 );
             }
             ServerMessage::Cdp(cdp_msg) => {
-                let is_navigation = cdp_msg.text.contains("Page.navigate");
+                // Dispatch on the parsed JSON method, not a substring of the raw text — a
+                // params value containing "Page.navigate"/"Fetch." must not misroute.
+                let method = serde_json::from_str::<CdpRequest>(&cdp_msg.text)
+                    .map(|r| r.method)
+                    .unwrap_or_default();
+                let is_navigation = method == "Page.navigate";
                 let has_interception = ctx.fetch_intercept.enabled;
 
                 if is_navigation && has_interception {
@@ -141,7 +146,7 @@ async fn cdp_processor(
                         &mut intercept_rx, &mut intercepted_paused,
                     ).await;
                 } else {
-                    if cdp_msg.text.contains("Fetch.") {
+                    if method.starts_with("Fetch.") {
                         handle_fetch_resolution(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, &mut intercepted_paused);
                     }
                     process_cdp_message(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx).await;
@@ -615,14 +620,16 @@ async fn handle_connection(
 
         match msg {
             Message::Text(text) => {
-                if text.contains("\"Browser.close\"") {
-                    if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                // Match the parsed method, not a raw substring (a URL/param containing
+                // "Browser.close" must not tear down the connection).
+                if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                    if req.method == "Browser.close" {
                         let resp = crate::types::CdpResponse::success(req.id, json!({}), None);
                         if let Ok(json) = serde_json::to_string(&resp) {
                             let _ = reply_tx.send(json);
                         }
+                        break;
                     }
-                    break;
                 }
 
                 if let Some(resp) = fast_path_response(&text) {

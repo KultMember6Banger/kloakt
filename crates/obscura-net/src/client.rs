@@ -363,7 +363,16 @@ impl ObscuraHttpClient {
                 }
             }
 
+            // On a cross-origin redirect, don't replay credential-bearing headers to the new
+            // origin (browsers strip Authorization/Cookie when the host changes).
+            let cross_origin = current_url.host_str() != url.host_str();
             for (k, v) in self.extra_headers.read().await.iter() {
+                if cross_origin {
+                    let kl = k.to_ascii_lowercase();
+                    if kl == "authorization" || kl == "proxy-authorization" || kl == "cookie" {
+                        continue;
+                    }
+                }
                 if let (Ok(name), Ok(val)) = (
                     HeaderName::from_bytes(k.as_bytes()),
                     HeaderValue::from_str(v),
