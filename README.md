@@ -257,6 +257,29 @@ This is also exposed through the MCP `kloakt_extract` tool via an optional `sche
 | `--eval` | — | JS expression per page |
 | `--format` | `json` | Output: `json` or `text` |
 
+### `kloakt benchmark <URL...>`
+
+Measure load performance per URL — average/min/max load time, request count, bytes, and DOM
+node count — as a table or `--json`.
+
+```bash
+kloakt benchmark https://example.com https://news.ycombinator.com --runs 3
+```
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--runs` | `1` | Runs per URL (reports the average) |
+| `--json` | off | Emit JSON instead of a table |
+| `--wait-until` | `load` | `load`, `domcontentloaded`, or `networkidle0` |
+
+### Challenge / bot-wall detection
+
+`kloakt extract --json` includes a `"challenge"` field reporting a detected captcha or bot
+wall (`recaptcha`, `hcaptcha`, `turnstile`, `cloudflare`, `datadome`, `perimeterx`) or
+`null`. This is **detection only** — kloakt tells you a page is gated so an agent can stop
+and back off; it does not attempt to solve or evade challenges. (Also surfaced via the MCP
+`kloakt_extract` output and the Python `Page.challenge` field.)
+
 ### Global flags
 
 | Flag | Default | Description |

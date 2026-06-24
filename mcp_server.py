@@ -182,6 +182,7 @@ def handle_request(request: dict) -> dict:
                         "title": page.title,
                         "content": page.content,
                         "meta": page.meta,
+                        "challenge": page.challenge,
                         "elapsed_ms": page.elapsed_ms,
                     }, indent=2)
                 return {

@@ -39,6 +39,9 @@ class Page:
     content: str
     meta: dict
     elapsed_ms: int
+    # Detected captcha / bot-wall type ("recaptcha", "cloudflare", ...) or None. Detection
+    # only — signals the page is gated so the caller can back off, not bypass it.
+    challenge: str | None = None
 
 
 def extract(
@@ -94,6 +97,7 @@ def extract(
         content=data["content"],
         meta=data.get("meta", {}),
         elapsed_ms=data.get("elapsed_ms", 0),
+        challenge=data.get("challenge"),
     )
 
 
