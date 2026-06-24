@@ -1,7 +1,8 @@
 """Kloakt MCP server — exposes cloaked headless browser tools to AI agents.
 
-Implements the Model Context Protocol (stdio JSON-RPC) so Claude Code
-subagents can call extract/fetch/scrape as native tools.
+Implements the Model Context Protocol (stdio JSON-RPC) so Claude Code subagents can
+call kloakt as native tools: extract/fetch/scrape/search/crawl, snapshot, screenshot,
+and persistent browser sessions (session open/act/read/list/close).
 
 Usage:
     python3 mcp_server.py
