@@ -26,6 +26,13 @@ impl CookieJar {
     }
 
     pub fn set_cookie(&self, set_cookie_str: &str, url: &Url) {
+        // Server Set-Cookie: HttpOnly is honored.
+        self.store_cookie(set_cookie_str, url, true);
+    }
+
+    /// Shared Set-Cookie storage with RFC 6265 validation. `allow_http_only` is false for
+    /// `document.cookie` (JS): JS can neither set HttpOnly nor overwrite an HttpOnly cookie.
+    fn store_cookie(&self, set_cookie_str: &str, url: &Url, allow_http_only: bool) {
         let parts: Vec<&str> = set_cookie_str.splitn(2, ';').collect();
         let name_value = parts[0].trim();
         let (name, value) = match name_value.split_once('=') {
@@ -33,7 +40,9 @@ impl CookieJar {
             None => return,
         };
 
-        let mut domain = url.host_str().unwrap_or("").to_lowercase();
+        let req_host = url.host_str().unwrap_or("").to_lowercase();
+        let mut domain = req_host.clone();
+        let mut domain_explicit = false;
         let mut path = url.path().to_string();
         let mut secure = false;
         let mut http_only = false;
@@ -47,6 +56,7 @@ impl CookieJar {
                     match key.trim().to_lowercase().as_str() {
                         "domain" => {
                             domain = val.trim().trim_start_matches('.').to_lowercase();
+                            domain_explicit = true;
                         }
                         "path" => {
                             path = val.trim().to_string();
@@ -61,11 +71,7 @@ impl CookieJar {
                                 if secs <= 0 {
                                     expires = Some(0);
                                 } else {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs();
-                                    expires = Some(now + secs as u64);
+                                    expires = Some(unix_now() + secs as u64);
                                 }
                             }
                         }
@@ -77,11 +83,26 @@ impl CookieJar {
                 } else {
                     match attr.to_lowercase().as_str() {
                         "secure" => secure = true,
-                        "httponly" => http_only = true,
+                        "httponly" if allow_http_only => http_only = true,
                         _ => {}
                     }
                 }
             }
+        }
+
+        // RFC 6265: an explicit Domain must domain-match the request host and must not be a
+        // bare public suffix / TLD. Otherwise the cookie is ignored — this blocks evil.com
+        // from setting a cookie scoped to example.com (or to "com").
+        if domain_explicit && (!domain.contains('.') || !domain_matches(&req_host, &domain)) {
+            return;
+        }
+
+        // Cookie name-prefix constraints (RFC 6265bis): ignore the cookie if violated.
+        if name.starts_with("__Secure-") && !secure {
+            return;
+        }
+        if name.starts_with("__Host-") && (!secure || path != "/" || domain_explicit) {
+            return;
         }
 
         if let Some(exp) = expires {
@@ -92,12 +113,18 @@ impl CookieJar {
                 }
                 return;
             }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if exp < now {
+            if exp < unix_now() {
                 return;
+            }
+        }
+
+        let mut cookies = self.cookies.write().unwrap();
+        // JS must not overwrite an existing HttpOnly cookie of the same name/domain.
+        if !allow_http_only {
+            if let Some(existing) = cookies.get(&domain).and_then(|m| m.get(&name)) {
+                if existing.http_only {
+                    return;
+                }
             }
         }
 
@@ -111,8 +138,6 @@ impl CookieJar {
             expires,
             same_site,
         };
-
-        let mut cookies = self.cookies.write().unwrap();
         cookies.entry(domain).or_default().insert(name, entry);
     }
 
@@ -142,7 +167,7 @@ impl CookieJar {
                 if entry.secure && !is_secure {
                     continue;
                 }
-                if !path.starts_with(&entry.path) {
+                if !path_matches(path, &entry.path) {
                     continue;
                 }
                 matching.push(format!("{}={}", entry.name, entry.value));
@@ -216,7 +241,7 @@ impl CookieJar {
                 if entry.secure && !is_secure {
                     continue;
                 }
-                if !path.starts_with(&entry.path) {
+                if !path_matches(path, &entry.path) {
                     continue;
                 }
                 matching.push(format!("{}={}", entry.name, entry.value));
@@ -227,92 +252,8 @@ impl CookieJar {
     }
 
     pub fn set_cookie_from_js(&self, cookie_str: &str, url: &Url) {
-        let parts: Vec<&str> = cookie_str.splitn(2, ';').collect();
-        let name_value = parts[0].trim();
-        let (name, value) = match name_value.split_once('=') {
-            Some((n, v)) => (n.trim().to_string(), v.trim().to_string()),
-            None => return,
-        };
-
-        let mut domain = url.host_str().unwrap_or("").to_lowercase();
-        let mut path = url.path().to_string();
-        let mut secure = false;
-        let mut expires: Option<u64> = None;
-        let mut same_site = "Lax".to_string();
-
-        if parts.len() > 1 {
-            for attr in parts[1].split(';') {
-                let attr = attr.trim();
-                if let Some((key, val)) = attr.split_once('=') {
-                    match key.trim().to_lowercase().as_str() {
-                        "domain" => {
-                            domain = val.trim().trim_start_matches('.').to_lowercase();
-                        }
-                        "path" => {
-                            path = val.trim().to_string();
-                        }
-                        "expires" => {
-                            if let Ok(ts) = parse_http_date(val.trim()) {
-                                expires = Some(ts);
-                            }
-                        }
-                        "max-age" => {
-                            if let Ok(secs) = val.trim().parse::<i64>() {
-                                if secs <= 0 {
-                                    expires = Some(0);
-                                } else {
-                                    let now = std::time::SystemTime::now()
-                                        .duration_since(std::time::UNIX_EPOCH)
-                                        .unwrap_or_default()
-                                        .as_secs();
-                                    expires = Some(now + secs as u64);
-                                }
-                            }
-                        }
-                        "samesite" => {
-                            same_site = val.trim().to_string();
-                        }
-                        _ => {}
-                    }
-                } else {
-                    match attr.to_lowercase().as_str() {
-                        "secure" => secure = true,
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        if let Some(exp) = expires {
-            if exp == 0 {
-                let mut cookies = self.cookies.write().unwrap();
-                if let Some(domain_cookies) = cookies.get_mut(&domain) {
-                    domain_cookies.remove(&name);
-                }
-                return;
-            }
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            if exp < now {
-                return;
-            }
-        }
-
-        let entry = CookieEntry {
-            name: name.clone(),
-            value,
-            path,
-            domain: domain.clone(),
-            secure,
-            http_only: false,
-            expires,
-            same_site,
-        };
-
-        let mut cookies = self.cookies.write().unwrap();
-        cookies.entry(domain).or_default().insert(name, entry);
+        // document.cookie: cannot set HttpOnly, and cannot overwrite an HttpOnly cookie.
+        self.store_cookie(cookie_str, url, false);
     }
 
     pub fn delete_cookie(&self, name: &str, domain: &str) {
@@ -395,6 +336,26 @@ fn domain_matches(host: &str, domain: &str) -> bool {
     host == domain || host.ends_with(&format!(".{}", domain))
 }
 
+/// RFC 6265 §5.1.4 path-match: cookie-path is a prefix of request-path, and either
+/// cookie-path ends in '/' or the next request-path char is '/'. Prevents a cookie scoped
+/// to `/foo` from leaking to `/foobar`.
+fn path_matches(request_path: &str, cookie_path: &str) -> bool {
+    if request_path == cookie_path {
+        return true;
+    }
+    if let Some(rest) = request_path.strip_prefix(cookie_path) {
+        return cookie_path.ends_with('/') || rest.starts_with('/');
+    }
+    false
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -471,6 +432,48 @@ mod tests {
         let url = Url::parse("https://example.com/").unwrap();
         jar.set_cookie("strict_cookie=val; SameSite=Strict", &url);
         assert!(jar.get_cookie_header(&url).contains("strict_cookie=val"));
+    }
+
+    #[test]
+    fn test_rejects_cross_site_domain() {
+        // A response from evil.com must not be able to set a cookie for example.com.
+        let jar = CookieJar::new();
+        let evil = Url::parse("https://evil.com/").unwrap();
+        jar.set_cookie("inject=bad; Domain=example.com", &evil);
+        let victim = Url::parse("https://example.com/").unwrap();
+        assert!(jar.get_cookie_header(&victim).is_empty());
+    }
+
+    #[test]
+    fn test_rejects_tld_domain() {
+        // Domain=com (a public suffix) must be ignored.
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        jar.set_cookie("wide=bad; Domain=com", &url);
+        assert!(jar.get_cookie_header(&url).is_empty());
+    }
+
+    #[test]
+    fn test_path_match_boundary() {
+        // Cookie scoped to /foo must not be sent to /foobar, but must be sent to /foo/bar.
+        let jar = CookieJar::new();
+        let set_url = Url::parse("https://example.com/foo").unwrap();
+        jar.set_cookie("p=1; Path=/foo", &set_url);
+        assert!(jar
+            .get_cookie_header(&Url::parse("https://example.com/foo/bar").unwrap())
+            .contains("p=1"));
+        assert!(jar
+            .get_cookie_header(&Url::parse("https://example.com/foobar").unwrap())
+            .is_empty());
+    }
+
+    #[test]
+    fn test_js_cannot_overwrite_httponly() {
+        let jar = CookieJar::new();
+        let url = Url::parse("https://example.com/").unwrap();
+        jar.set_cookie("sess=server; HttpOnly", &url);
+        jar.set_cookie_from_js("sess=stolen", &url);
+        assert!(jar.get_cookie_header(&url).contains("sess=server"));
     }
 
     #[test]
