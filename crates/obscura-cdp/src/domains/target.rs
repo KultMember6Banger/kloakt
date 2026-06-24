@@ -55,7 +55,25 @@ pub async fn handle(method: &str, params: &Value, ctx: &mut CdpContext) -> Resul
         }
         "createTarget" => {
             let url = params.get("url").and_then(|v| v.as_str()).unwrap_or("about:blank");
-            let page_id = ctx.create_page();
+
+            // Optional: bind the new page to a NAMED session context so its
+            // cookies/JS state persist across reconnects. Accept either
+            // `browserContextName` (the session name) or `browserContextId`
+            // (which equals the name in this implementation). When absent, fall
+            // back to the shared default context (legacy behavior).
+            let named = params
+                .get("browserContextName")
+                .and_then(|v| v.as_str())
+                .or_else(|| params.get("browserContextId").and_then(|v| v.as_str()))
+                .filter(|s| !s.is_empty() && *s != ctx.default_context.id);
+
+            let page_id = match named {
+                Some(name) => {
+                    let context = ctx.get_or_create_named_context(name);
+                    ctx.create_page_in(context)
+                }
+                None => ctx.create_page(),
+            };
             let session_id = format!("{}-session", page_id);
 
             if let Some(page) = ctx.get_page_mut(&page_id) {

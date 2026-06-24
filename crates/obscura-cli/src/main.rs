@@ -1,3 +1,5 @@
+mod session;
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -149,6 +151,121 @@ enum Command {
         wait_until: String,
     },
 
+    /// Emit an indexed accessibility/structure tree of the page — an agent-vision
+    /// substitute (tags, text, roles, what's clickable/input, visibility). Always JSON.
+    Snapshot {
+        url: String,
+
+        #[arg(long, default_value_t = 10)]
+        wait: u64,
+
+        #[arg(long, default_value = "load")]
+        wait_until: String,
+
+        #[arg(long)]
+        stealth: bool,
+
+        #[arg(long, default_value_t = 0, help = "Extra milliseconds to wait after page load for async content")]
+        delay: u64,
+
+        #[arg(long, help = "Only emit interactive elements (links, buttons, inputs, selects)")]
+        interactive: bool,
+
+        #[arg(long, default_value_t = 1500, help = "Maximum number of nodes to emit")]
+        max_nodes: usize,
+    },
+
+    /// Capture a real PNG screenshot by delegating to a locally-installed Chrome/Chromium.
+    /// kloakt renders DOM+JS but has no rasterizer, so pixels come from system Chrome.
+    Screenshot {
+        url: String,
+
+        #[arg(long, short, default_value = "screenshot.png", help = "Output PNG path")]
+        output: String,
+
+        #[arg(long, default_value_t = 1280)]
+        width: u32,
+
+        #[arg(long, default_value_t = 800)]
+        height: u32,
+
+        #[arg(long, help = "Path to a Chrome/Chromium/Edge binary (overrides auto-detect; or set KLOAKT_CHROME)")]
+        chrome: Option<String>,
+    },
+
+    /// Drive a persistent, named browser session against a running `kloakt serve`
+    /// daemon. Cookies AND page/JS state survive across separate invocations.
+    Session {
+        #[command(subcommand)]
+        action: SessionCommand,
+    },
+
+}
+
+#[derive(Subcommand)]
+enum SessionCommand {
+    /// Open (or reattach to) a named session and create a page in it.
+    Open {
+        name: String,
+
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+
+        #[arg(long)]
+        url: Option<String>,
+    },
+
+    /// Navigate the session's page to a URL.
+    Nav {
+        name: String,
+        url: String,
+    },
+
+    /// Evaluate a JS expression in the session's page; print the JSON value.
+    Eval {
+        name: String,
+        expression: String,
+    },
+
+    /// Print document.body.innerText for the session's page.
+    Text {
+        name: String,
+    },
+
+    /// Emit an indexed accessibility/structure tree of the session's page.
+    Snapshot {
+        name: String,
+
+        #[arg(long, help = "Only emit interactive elements (links, buttons, inputs, selects)")]
+        interactive: bool,
+
+        #[arg(long, default_value_t = 1500, help = "Maximum number of nodes to emit")]
+        max_nodes: usize,
+    },
+
+    /// Click the first element matching a CSS selector.
+    Click {
+        name: String,
+        selector: String,
+    },
+
+    /// Focus an element, set its value, and fire input/change events.
+    Type {
+        name: String,
+        selector: String,
+        text: String,
+    },
+
+    /// List the names of all open sessions on the daemon.
+    List {
+        #[arg(long, default_value_t = 9222)]
+        port: u16,
+    },
+
+    /// Close the named session (drops its pages + cookies) and delete local state.
+    Close {
+        name: String,
+    },
 }
 
 
@@ -235,6 +352,43 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Benchmark { urls, runs, json, wait_until }) => {
             run_benchmark(urls, runs, json, &wait_until).await?;
+        }
+        Some(Command::Snapshot { url, wait, wait_until, stealth, delay, interactive, max_nodes }) => {
+            run_snapshot(&url, wait, &wait_until, stealth, delay, interactive, max_nodes, obey_robots).await?;
+        }
+        Some(Command::Screenshot { url, output, width, height, chrome }) => {
+            run_screenshot(&url, &output, width, height, chrome).await?;
+        }
+        Some(Command::Session { action }) => {
+            match action {
+                SessionCommand::Open { name, port, url } => {
+                    session::open(&name, port, url.as_deref()).await?;
+                }
+                SessionCommand::Nav { name, url } => {
+                    session::nav(&name, &url).await?;
+                }
+                SessionCommand::Eval { name, expression } => {
+                    session::eval(&name, &expression).await?;
+                }
+                SessionCommand::Text { name } => {
+                    session::text(&name).await?;
+                }
+                SessionCommand::Snapshot { name, interactive, max_nodes } => {
+                    session::snapshot(&name, interactive, max_nodes).await?;
+                }
+                SessionCommand::Click { name, selector } => {
+                    session::click(&name, &selector).await?;
+                }
+                SessionCommand::Type { name, selector, text } => {
+                    session::type_text(&name, &selector, &text).await?;
+                }
+                SessionCommand::List { port } => {
+                    session::list(port).await?;
+                }
+                SessionCommand::Close { name } => {
+                    session::close(&name).await?;
+                }
+            }
         }
         None => {
             print_banner(args.port);
@@ -1256,13 +1410,15 @@ fn build_schema_js(schema: &serde_json::Map<String, serde_json::Value>) -> Strin
     let mut fields = Vec::new();
     for (field, spec_val) in schema {
         let spec = spec_val.as_str().unwrap_or("").trim();
-        let (spec, all) = match spec.strip_suffix("[]") {
-            Some(s) => (s.trim(), true),
-            None => (spec, false),
-        };
-        let (selector, attr) = match spec.split_once('@') {
+        // Split `@attr` first so the `[]` array marker is recognized whether it sits
+        // before the attribute (`a[]@href`, the documented form) or at the very end.
+        let (spec, attr) = match spec.split_once('@') {
             Some((s, a)) => (s.trim(), Some(a.trim())),
             None => (spec, None),
+        };
+        let (selector, all) = match spec.strip_suffix("[]") {
+            Some(s) => (s.trim(), true),
+            None => (spec, false),
         };
         let getter = match attr {
             Some(a) => format!("el.getAttribute({})", js_str(a)),
@@ -1283,6 +1439,217 @@ fn build_schema_js(schema: &serde_json::Map<String, serde_json::Value>) -> Strin
         fields.push(format!("{}:{}", js_str(field), expr));
     }
     format!("JSON.stringify({{{}}})", fields.join(","))
+}
+
+/// Build the JS that walks the live DOM and emits an indexed accessibility/structure tree.
+/// Each entry is compact: i (index), tag, depth, vis (visible), and — when present —
+/// click (interactive), role, text, type/value (form fields), href (links), id + name
+/// (selector identifiers), and label (accessible name / associated <label>).
+/// `interactive_only` keeps just the actionable elements; `max_nodes` caps the output.
+fn build_snapshot_js(interactive_only: bool, max_nodes: usize) -> String {
+    format!(r#"
+(function(){{
+  var MAX = {max};
+  var INTERACTIVE_ONLY = {interactive};
+  var out = [];
+  var id = 0;
+  function visible(el){{
+    return !!(el.offsetWidth || el.offsetHeight || (el.getClientRects && el.getClientRects().length));
+  }}
+  function clickable(el, tag, role){{
+    if (tag === 'a' || tag === 'button' || tag === 'select' || tag === 'textarea') return true;
+    if (tag === 'input') return ((el.getAttribute('type')||'text').toLowerCase() !== 'hidden');
+    if (role && /^(button|link|menuitem|menuitemcheckbox|tab|checkbox|radio|switch|option)$/.test(role)) return true;
+    if (el.hasAttribute && el.hasAttribute('onclick')) return true;
+    return false;
+  }}
+  function directText(el){{
+    var t = '';
+    var cn = el.childNodes || [];
+    for (var i=0;i<cn.length;i++){{ if (cn[i].nodeType === 3) t += cn[i].nodeValue; }}
+    t = t.replace(/\s+/g,' ').trim();
+    if (!t && el.children && el.children.length === 0) t = (el.textContent||'').replace(/\s+/g,' ').trim();
+    return t.slice(0,160);
+  }}
+  function walk(el, depth){{
+    if (out.length >= MAX) return;
+    if (!el || el.nodeType !== 1) return;
+    var tag = (el.tagName||'').toLowerCase();
+    if (tag === 'script' || tag === 'style' || tag === 'noscript' || tag === 'template') return;
+    var role = (el.getAttribute && (el.getAttribute('role')||'') || '').toLowerCase();
+    var isClick = clickable(el, tag, role);
+    var landmark = /^(main|nav|header|footer|form|section|article|aside|h1|h2|h3|h4|h5|h6|ul|ol|table)$/.test(tag);
+    var txt = directText(el);
+    var include = INTERACTIVE_ONLY ? isClick
+                                   : (isClick || landmark || (txt.length > 0) || (role.length > 0));
+    if (include) {{
+      var node = {{ i: id++, tag: tag, depth: depth, vis: visible(el) }};
+      if (isClick) node.click = true;
+      if (role) node.role = role;
+      if (txt) node.text = txt;
+      if (tag === 'input' || tag === 'select' || tag === 'textarea') {{
+        var ty = el.getAttribute && el.getAttribute('type'); if (ty) node.type = ty.toLowerCase();
+        if (el.value) node.value = String(el.value).slice(0,120);
+        if (el.disabled) node.disabled = true;
+      }}
+      if (tag === 'a') {{ var h = el.getAttribute('href'); if (h) node.href = h; }}
+      // Identifiers an agent needs to build a selector for this element.
+      if (el.id) node.id = String(el.id).slice(0,80);
+      var nm = el.getAttribute && el.getAttribute('name');
+      if (nm) node.name = String(nm).slice(0,80);
+      // Accessible label: aria-label/placeholder/alt/title, falling back to an
+      // associated <label> (for="id" or wrapping) for form controls.
+      var label = el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.getAttribute('alt') || el.getAttribute('title'));
+      if (!label && (tag === 'input' || tag === 'select' || tag === 'textarea' || tag === 'button')) {{
+        try {{
+          if (el.id) {{ var lf = document.querySelector('label[for=' + JSON.stringify(el.id) + ']'); if (lf) label = lf.textContent; }}
+          if (!label && el.closest) {{ var lc = el.closest('label'); if (lc) label = lc.textContent; }}
+        }} catch(e) {{}}
+      }}
+      if (label) node.label = String(label).replace(/\s+/g,' ').trim().slice(0,120);
+      out.push(node);
+    }}
+    var ch = el.children || [];
+    for (var j=0;j<ch.length;j++) walk(ch[j], depth+1);
+  }}
+  try {{ walk(document.body, 0); }} catch(e) {{}}
+  return JSON.stringify(out);
+}})()
+"#, max = max_nodes, interactive = if interactive_only { "true" } else { "false" })
+}
+
+/// `kloakt snapshot` — render the page, then emit an indexed structure tree (always JSON).
+#[allow(clippy::too_many_arguments)]
+async fn run_snapshot(
+    url_str: &str,
+    wait_secs: u64,
+    wait_until: &str,
+    stealth: bool,
+    delay_ms: u64,
+    interactive: bool,
+    max_nodes: usize,
+    obey_robots: bool,
+) -> anyhow::Result<()> {
+    if obey_robots && !robots_allows(url_str, "kloakt").await {
+        anyhow::bail!("Blocked by robots.txt: {}", url_str);
+    }
+    let context = Arc::new(BrowserContext::with_options("snapshot".to_string(), None, stealth));
+    let mut page = Page::new("snapshot-page".to_string(), context);
+    page.set_wait_timeout_secs(wait_secs);
+
+    let wait_condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
+    let start = Instant::now();
+    page.navigate_with_wait(url_str, wait_condition).await.map_err(|e| {
+        anyhow::anyhow!("Failed to navigate to {}: {}", url_str, e)
+    })?;
+
+    if delay_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    let challenge = detect_challenge(&mut page);
+    let js = build_snapshot_js(interactive, max_nodes);
+    let nodes = match page.evaluate(&js) {
+        serde_json::Value::String(s) => {
+            serde_json::from_str::<serde_json::Value>(&s).unwrap_or_else(|_| serde_json::Value::Array(vec![]))
+        }
+        other => other,
+    };
+    let count = nodes.as_array().map(|a| a.len()).unwrap_or(0);
+
+    let out = serde_json::json!({
+        "url": page.url_string(),
+        "title": page.title.clone(),
+        "count": count,
+        "nodes": nodes,
+        "challenge": challenge,
+        "elapsed_ms": start.elapsed().as_millis(),
+    });
+    println!("{}", serde_json::to_string_pretty(&out)?);
+    Ok(())
+}
+
+/// Locate a usable Chrome/Chromium/Edge binary: explicit flag, then env, then common
+/// install paths, then PATH. kloakt has no rasterizer of its own, so screenshots delegate.
+fn find_chrome(explicit: Option<&str>) -> Option<String> {
+    if let Some(p) = explicit {
+        if std::path::Path::new(p).exists() {
+            return Some(p.to_string());
+        }
+    }
+    for var in ["KLOAKT_CHROME", "CHROME_PATH"] {
+        if let Ok(p) = std::env::var(var) {
+            if !p.is_empty() && std::path::Path::new(&p).exists() {
+                return Some(p);
+            }
+        }
+    }
+    let candidates = [
+        "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        "/usr/bin/google-chrome",
+        "/usr/bin/google-chrome-stable",
+        "/usr/bin/chromium",
+        "/usr/bin/chromium-browser",
+        "/usr/bin/microsoft-edge",
+        "/snap/bin/chromium",
+    ];
+    for c in candidates {
+        if std::path::Path::new(c).exists() {
+            return Some(c.to_string());
+        }
+    }
+    for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "chrome"] {
+        if let Ok(out) = std::process::Command::new("which").arg(name).output() {
+            if out.status.success() {
+                let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !p.is_empty() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// `kloakt screenshot` — delegate to a system Chrome for a real PNG (kloakt has no rasterizer).
+async fn run_screenshot(
+    url_str: &str,
+    output: &str,
+    width: u32,
+    height: u32,
+    chrome: Option<String>,
+) -> anyhow::Result<()> {
+    let chrome_bin = find_chrome(chrome.as_deref()).ok_or_else(|| anyhow::anyhow!(
+        "No Chrome/Chromium/Edge found. kloakt renders DOM+JS but has no rasterizer, so screenshots \
+         delegate to a system browser. Install Chrome/Chromium or pass --chrome <path> (or set KLOAKT_CHROME)."
+    ))?;
+
+    let status = std::process::Command::new(&chrome_bin)
+        .arg("--headless=new")
+        .arg("--disable-gpu")
+        .arg("--no-sandbox")
+        .arg("--hide-scrollbars")
+        .arg(format!("--window-size={},{}", width, height))
+        .arg(format!("--screenshot={}", output))
+        .arg(url_str)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map_err(|e| anyhow::anyhow!("Failed to launch Chrome at {}: {}", chrome_bin, e))?;
+
+    if !status.success() || !std::path::Path::new(output).exists() {
+        anyhow::bail!("Chrome screenshot failed (exit {:?}) — no PNG written to {}", status.code(), output);
+    }
+
+    println!("{}", serde_json::to_string_pretty(&serde_json::json!({
+        "output": output,
+        "width": width,
+        "height": height,
+        "renderer": chrome_bin,
+    }))?);
+    Ok(())
 }
 
 /// JS that detects common captcha / bot-wall challenges on the loaded page. Returns the

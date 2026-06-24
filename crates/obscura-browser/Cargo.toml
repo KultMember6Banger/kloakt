@@ -2,6 +2,12 @@
 name = "obscura-browser"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Browser orchestration for Kloakt: page lifecycle, navigation, and SPA-aware content extraction for the cloaked headless browser."
+keywords = ["headless", "browser", "scraping", "spa", "automation"]
+categories = ["web-programming", "api-bindings"]
+readme = "../../README.md"
 
 [features]
 default = []

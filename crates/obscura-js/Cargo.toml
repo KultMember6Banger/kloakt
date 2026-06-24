@@ -2,6 +2,12 @@
 name = "obscura-js"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "V8-based JavaScript execution and DOM runtime for the Kloakt cloaked headless browser."
+keywords = ["javascript", "v8", "deno", "headless", "runtime"]
+categories = ["web-programming", "api-bindings"]
+readme = "../../README.md"
 
 [build-dependencies]
 deno_core = "0.350"

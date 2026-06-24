@@ -14,6 +14,15 @@ pub struct CdpContext {
     pub sessions: HashMap<String, String>, // session_id -> page_id
     pub pending_events: Vec<CdpEvent>,
     pub default_context: Arc<BrowserContext>,
+    // Named, long-lived browser contexts ("sessions"). Each keeps its own
+    // Arc<CookieJar> and HTTP client, so cookies + auth state survive across
+    // multiple short-lived client connections. Keyed by the caller-supplied
+    // name (e.g. "login-acme"). Pages created against a named context share
+    // its cookie jar; pages created without a name use `default_context`.
+    pub named_contexts: HashMap<String, Arc<BrowserContext>>,
+    // Options remembered so named contexts inherit the daemon's proxy/stealth.
+    proxy: Option<String>,
+    stealth: bool,
     page_counter: u32,
     pub preload_scripts: Vec<(String, String)>, // (identifier, source)
     pub preload_counter: u32,
@@ -41,7 +50,7 @@ impl CdpContext {
     pub fn new_with_options(proxy: Option<String>, stealth: bool) -> Self {
         let default_context = Arc::new(BrowserContext::with_options(
             "default".to_string(),
-            proxy,
+            proxy.clone(),
             stealth,
         ));
         CdpContext {
@@ -49,6 +58,9 @@ impl CdpContext {
             sessions: HashMap::new(),
             pending_events: Vec::new(),
             default_context,
+            named_contexts: HashMap::new(),
+            proxy,
+            stealth,
             page_counter: 0,
             preload_scripts: Vec::new(),
             preload_counter: 0,
@@ -59,12 +71,80 @@ impl CdpContext {
     }
 
     pub fn create_page(&mut self) -> String {
+        self.create_page_in(self.default_context.clone())
+    }
+
+    /// Create a page bound to the given browser context (shared cookie jar / HTTP client).
+    pub fn create_page_in(&mut self, context: Arc<BrowserContext>) -> String {
         self.page_counter += 1;
         let page_id = format!("page-{}", self.page_counter);
-        let mut page = Page::new(page_id.clone(), self.default_context.clone());
+        let mut page = Page::new(page_id.clone(), context);
         page.navigate_blank();
         self.pages.push(page);
         page_id
+    }
+
+    /// Get the Arc<BrowserContext> for a named session, creating it if needed.
+    /// The returned context persists in `named_contexts` until `close_named_context`.
+    pub fn get_or_create_named_context(&mut self, name: &str) -> Arc<BrowserContext> {
+        if let Some(ctx) = self.named_contexts.get(name) {
+            return ctx.clone();
+        }
+        // Use the daemon's proxy/stealth so named sessions behave like default.
+        // The context id is the caller-supplied name, which surfaces as
+        // browserContextId in Target/Session responses.
+        let context = Arc::new(BrowserContext::with_options(
+            name.to_string(),
+            self.proxy.clone(),
+            self.stealth,
+        ));
+        self.named_contexts.insert(name.to_string(), context.clone());
+        context
+    }
+
+    /// Look up an existing named context without creating one.
+    pub fn get_named_context(&self, name: &str) -> Option<Arc<BrowserContext>> {
+        self.named_contexts.get(name).cloned()
+    }
+
+    /// Resolve a named context by its name OR by its browserContextId (same value here).
+    pub fn find_named_context(&self, name_or_id: &str) -> Option<Arc<BrowserContext>> {
+        if let Some(c) = self.named_contexts.get(name_or_id) {
+            return Some(c.clone());
+        }
+        self.named_contexts
+            .values()
+            .find(|c| c.id == name_or_id)
+            .cloned()
+    }
+
+    /// Names of all open named contexts (sessions).
+    pub fn list_named_contexts(&self) -> Vec<String> {
+        self.named_contexts.keys().cloned().collect()
+    }
+
+    /// Drop a named context: removes its pages, sessions and cookie jar.
+    /// Returns true if a context with that name existed.
+    pub fn close_named_context(&mut self, name: &str) -> bool {
+        let context = match self.named_contexts.remove(name) {
+            Some(c) => c,
+            None => return false,
+        };
+        // Clear cookies eagerly (other Arc clones held by in-flight pages would
+        // otherwise keep the jar alive).
+        context.cookie_jar.clear();
+        // Remove every page bound to this context and any sessions pointing at them.
+        let context_id = context.id.clone();
+        let removed_page_ids: Vec<String> = self
+            .pages
+            .iter()
+            .filter(|p| p.context.id == context_id)
+            .map(|p| p.id.clone())
+            .collect();
+        self.pages.retain(|p| p.context.id != context_id);
+        self.sessions
+            .retain(|_, page_id| !removed_page_ids.contains(page_id));
+        true
     }
 
     pub fn get_page(&self, id: &str) -> Option<&Page> {
@@ -126,6 +206,7 @@ pub async fn dispatch(req: &CdpRequest, ctx: &mut CdpContext) -> CdpResponse {
 
     let result = match domain {
         "Target" => domains::target::handle(method, &req.params, ctx).await,
+        "Session" => domains::session::handle(method, &req.params, ctx).await,
         "Browser" => domains::browser::handle(method, &req.params).await,
         "Page" => domains::page::handle(method, &req.params, ctx, &req.session_id).await,
         "DOM" => domains::dom::handle(method, &req.params, ctx, &req.session_id).await,

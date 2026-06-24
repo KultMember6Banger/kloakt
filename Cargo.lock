@@ -1631,6 +1631,7 @@ version = "0.1.2"
 dependencies = [
  "anyhow",
  "clap",
+ "futures-util",
  "obscura-browser",
  "obscura-cdp",
  "obscura-dom",
@@ -1639,6 +1640,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
  "tracing",
  "tracing-subscriber",
  "url",

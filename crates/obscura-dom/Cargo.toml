@@ -2,6 +2,12 @@
 name = "obscura-dom"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTML5 DOM parsing, CSS selector matching, and content/markdown extraction for the Kloakt cloaked headless browser."
+keywords = ["html", "dom", "scraping", "markdown", "css"]
+categories = ["parsing", "web-programming"]
+readme = "../../README.md"
 
 [dependencies]
 html5ever = { workspace = true }
