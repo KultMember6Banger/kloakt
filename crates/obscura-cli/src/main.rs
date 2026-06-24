@@ -22,7 +22,7 @@ struct Args {
     #[arg(long)]
     proxy: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, global = true, help = "Respect robots.txt — refuse to fetch disallowed paths")]
     obey_robots: bool,
 
     #[arg(long, global = true, help = "Allow fetching private/internal/loopback hosts (disables SSRF guard; off by default)")]
@@ -180,6 +180,8 @@ async fn main() -> anyhow::Result<()> {
         .with_writer(std::io::stderr)
         .init();
 
+    let obey_robots = args.obey_robots;
+
     match args.command {
         Some(Command::Serve { port, proxy, user_agent, stealth, workers }) => {
             print_banner(port);
@@ -206,13 +208,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Command::Fetch { url, dump, selector, wait, wait_until, user_agent, stealth, eval, quiet }) => {
-            run_fetch(&url, dump, selector, wait, &wait_until, user_agent, stealth, eval, quiet).await?;
+            run_fetch(&url, dump, selector, wait, &wait_until, user_agent, stealth, eval, quiet, obey_robots).await?;
         }
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency, &format, timeout).await?;
         }
         Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har }) => {
-            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har).await?;
+            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har, obey_robots).await?;
         }
         None => {
             print_banner(args.port);
@@ -359,7 +361,11 @@ async fn run_fetch(
     stealth: bool,
     eval: Option<String>,
     quiet: bool,
+    obey_robots: bool,
 ) -> anyhow::Result<()> {
+    if obey_robots && !robots_allows(url_str, "kloakt").await {
+        anyhow::bail!("Blocked by robots.txt: {}", url_str);
+    }
     let context = Arc::new(BrowserContext::with_options("fetch".to_string(), None, stealth));
     let mut page = Page::new("fetch-page".to_string(), context);
     page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
@@ -751,7 +757,11 @@ async fn run_extract(
     delay_ms: u64,
     schema: Option<String>,
     har: Option<String>,
+    obey_robots: bool,
 ) -> anyhow::Result<()> {
+    if obey_robots && !robots_allows(url_str, "kloakt").await {
+        anyhow::bail!("Blocked by robots.txt: {}", url_str);
+    }
     let context = Arc::new(BrowserContext::with_options("extract".to_string(), None, stealth));
     let mut page = Page::new("extract-page".to_string(), context);
     page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
@@ -955,6 +965,32 @@ async fn run_extract(
     }
 
     Ok(())
+}
+
+/// Fetch and consult the site's robots.txt for `url_str`. Returns true (allowed) on any
+/// fetch/parse error or missing file — fail-open, per robots convention.
+async fn robots_allows(url_str: &str, agent: &str) -> bool {
+    let url = match url::Url::parse(url_str) {
+        Ok(u) => u,
+        Err(_) => return true,
+    };
+    let host = match url.host_str() {
+        Some(h) => h.to_string(),
+        None => return true,
+    };
+    let robots_url = format!("{}://{}/robots.txt", url.scheme(), host);
+    let cache = obscura_net::robots::RobotsCache::new();
+    if let Ok(ru) = url::Url::parse(&robots_url) {
+        let client = obscura_net::client::ObscuraHttpClient::new();
+        if let Ok(resp) = client.fetch(&ru).await {
+            if resp.status == 200 {
+                if let Ok(body) = resp.text() {
+                    cache.parse_and_store(&host, &body, agent);
+                }
+            }
+        }
+    }
+    cache.is_allowed(&host, url.path())
 }
 
 /// Build a HAR 1.2 log from the page's captured network events.
