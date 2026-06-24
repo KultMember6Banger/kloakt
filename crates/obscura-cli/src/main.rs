@@ -2003,3 +2003,63 @@ fn dump_links(page: &Page) {
         }
     });
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn schema_js(field: &str, spec: &str) -> String {
+        let mut m = serde_json::Map::new();
+        m.insert(field.to_string(), serde_json::Value::String(spec.to_string()));
+        build_schema_js(&m)
+    }
+
+    #[test]
+    fn schema_array_attr_is_not_treated_as_selector() {
+        // Regression: `a[]@href` must split `@` first, then strip the `[]` marker,
+        // producing querySelectorAll("a") + getAttribute("href") — never selector "a[]"
+        // (the old order strip-`[]`-first left "a[]" and returned null).
+        let js = schema_js("links", "a[]@href");
+        assert!(js.contains(r#"querySelectorAll("a")"#), "got: {js}");
+        assert!(js.contains(r#"getAttribute("href")"#), "got: {js}");
+        assert!(!js.contains("a[]"), "selector must not retain the [] marker: {js}");
+    }
+
+    #[test]
+    fn schema_array_text() {
+        let js = schema_js("texts", "a[]");
+        assert!(js.contains(r#"querySelectorAll("a")"#));
+        assert!(js.contains("el.textContent"));
+    }
+
+    #[test]
+    fn schema_single_text() {
+        let js = schema_js("price", ".price");
+        assert!(js.contains(r#"querySelector(".price")"#));
+        assert!(js.contains("el.textContent"));
+        assert!(!js.contains("querySelectorAll"), "single match must not use *All: {js}");
+    }
+
+    #[test]
+    fn schema_single_attr() {
+        let js = schema_js("u", "a@href");
+        assert!(js.contains(r#"querySelector("a")"#));
+        assert!(js.contains(r#"getAttribute("href")"#));
+    }
+
+    #[test]
+    fn snapshot_js_respects_flags_and_emits_identifiers() {
+        let full = build_snapshot_js(false, 1500);
+        assert!(full.contains("var MAX = 1500"));
+        assert!(full.contains("INTERACTIVE_ONLY = false"));
+        assert!(full.contains("document.body"));
+        assert!(full.contains("JSON.stringify"));
+        // Form-targeting identifiers added during the live drive.
+        assert!(full.contains("getAttribute('name')"), "snapshot must surface the name attr");
+        assert!(full.contains("node.label"), "snapshot must surface an accessible label");
+
+        let interactive = build_snapshot_js(true, 50);
+        assert!(interactive.contains("var MAX = 50"));
+        assert!(interactive.contains("INTERACTIVE_ONLY = true"));
+    }
+}
