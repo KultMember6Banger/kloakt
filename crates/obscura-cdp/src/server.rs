@@ -79,10 +79,15 @@ pub async fn start_with_options(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(&addr).await?;
 
+    // Unguessable per-session token embedded in the WebSocket path (Chrome convention).
+    // Clients discover it via /json/version; a WS upgrade without it is rejected. Together
+    // with the Host-header check this gates the arbitrary-JS CDP port.
+    let token: std::sync::Arc<str> = uuid::Uuid::new_v4().to_string().into();
+
     info!("Kloakt CDP server listening on ws://127.0.0.1:{}", port);
     info!(
-        "DevTools endpoint: ws://127.0.0.1:{}/devtools/browser",
-        port
+        "DevTools endpoint: ws://127.0.0.1:{}/devtools/browser/{}",
+        port, token
     );
 
     let local = tokio::task::LocalSet::new();
@@ -97,8 +102,9 @@ pub async fn start_with_options(
                     Ok((stream, peer_addr)) => {
                         info!("New connection from {}", peer_addr);
                         let tx = msg_tx.clone();
+                        let token = token.clone();
                         tokio::task::spawn_local(async move {
-                            if let Err(e) = handle_connection(stream, port, tx).await {
+                            if let Err(e) = handle_connection(stream, port, tx, &token).await {
                                 if !format!("{}", e).contains("close") {
                                     error!("Connection error from {}: {}", peer_addr, e);
                                 }
@@ -564,6 +570,7 @@ async fn handle_connection(
     stream: TcpStream,
     port: u16,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
+    token: &str,
 ) -> anyhow::Result<()> {
     // Peek the request head once, validate the Host header (DNS-rebinding guard), then route.
     let mut peek_buf = [0u8; 2048];
@@ -576,13 +583,20 @@ async fn handle_connection(
     }
 
     if head.starts_with("GET ") {
+        // The /json discovery endpoints are unauthenticated (they only reveal the token URL).
         if head.contains("/json/version") {
-            return handle_http_json(stream, port, "version").await;
+            return handle_http_json(stream, port, "version", token).await;
         } else if head.contains("/json/list") || head.contains("/json\r\n") || head.contains("/json HTTP") {
-            return handle_http_json(stream, port, "list").await;
+            return handle_http_json(stream, port, "list", token).await;
         } else if head.contains("/json/protocol") {
-            return handle_http_json(stream, port, "protocol").await;
+            return handle_http_json(stream, port, "protocol", token).await;
         }
+    }
+
+    // WebSocket upgrade: require the session token in the request path.
+    if !head.contains(token) {
+        warn!("Rejecting CDP WebSocket: missing or invalid session token");
+        return Ok(());
     }
 
     let ws_stream = tokio_tungstenite::accept_async(stream).await?;
@@ -653,7 +667,7 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyhow::Result<()> {
+async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str, token: &str) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = stream;
@@ -667,7 +681,7 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
             "User-Agent": concat!("Kloakt/", env!("CARGO_PKG_VERSION"), " (Headless Browser)"),
             "V8-Version": "N/A",
             "WebKit-Version": "N/A",
-            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/browser", port),
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/browser/{}", port, token),
         }))?,
         "list" => serde_json::to_string_pretty(&json!([{
             "description": "",
@@ -676,7 +690,7 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
             "title": "",
             "type": "page",
             "url": "about:blank",
-            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/page-1", port),
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/page-1/{}", port, token),
         }]))?,
         "protocol" => {
             serde_json::to_string_pretty(&json!({ "version": { "major": "1", "minor": "3" } }))?

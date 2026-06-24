@@ -152,11 +152,15 @@ Exposes `kloakt_extract` and `kloakt_fetch` as native tools.
 
 ### Puppeteer
 
+The CDP server embeds a per-session token in the WebSocket path (like Chrome). Connect via
+`browserURL` so the client discovers the token from `/json/version` automatically — don't
+hardcode the `ws://.../devtools/browser` path.
+
 ```javascript
 import puppeteer from 'puppeteer-core';
 
 const browser = await puppeteer.connect({
-  browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser',
+  browserURL: 'http://127.0.0.1:9222', // discovers the tokenized ws endpoint
 });
 
 const page = await browser.newPage();
@@ -174,7 +178,7 @@ await browser.disconnect();
 import { chromium } from 'playwright-core';
 
 const browser = await chromium.connectOverCDP({
-  endpointURL: 'ws://127.0.0.1:9222',
+  endpointURL: 'http://127.0.0.1:9222', // discovers the tokenized ws endpoint
 });
 
 const page = await browser.newContext().then(ctx => ctx.newPage());
