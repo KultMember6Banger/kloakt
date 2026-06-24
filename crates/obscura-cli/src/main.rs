@@ -130,6 +130,9 @@ enum Command {
 
         #[arg(long, value_name = "FILE", help = "Write captured network activity to a HAR file")]
         har: Option<String>,
+
+        #[arg(long, default_value_t = 0, value_name = "SECS", help = "Cache the result on disk and reuse it for this many seconds (0 = no cache)")]
+        cache_ttl: u64,
     },
 
 }
@@ -213,8 +216,8 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency, &format, timeout).await?;
         }
-        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har }) => {
-            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har, obey_robots).await?;
+        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har, cache_ttl }) => {
+            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har, obey_robots, cache_ttl).await?;
         }
         None => {
             print_banner(args.port);
@@ -758,7 +761,24 @@ async fn run_extract(
     schema: Option<String>,
     har: Option<String>,
     obey_robots: bool,
+    cache_ttl: u64,
 ) -> anyhow::Result<()> {
+    // Cache key covers everything that changes the output.
+    let cache_key = cache_key_for(&[
+        url_str,
+        &format!("{:?}", format),
+        &main_only.to_string(),
+        &max_chars.map(|n| n.to_string()).unwrap_or_default(),
+        schema.as_deref().unwrap_or(""),
+        wait_until,
+    ]);
+    if cache_ttl > 0 {
+        if let Some(cached) = cache_lookup(&cache_key, cache_ttl) {
+            print!("{}", cached);
+            return Ok(());
+        }
+    }
+
     if obey_robots && !robots_allows(url_str, "kloakt").await {
         anyhow::bail!("Blocked by robots.txt: {}", url_str);
     }
@@ -809,7 +829,11 @@ async fn run_extract(
             "data": data,
             "elapsed_ms": start.elapsed().as_millis(),
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        let output = format!("{}\n", serde_json::to_string_pretty(&out)?);
+        if cache_ttl > 0 {
+            cache_store(&cache_key, &output);
+        }
+        print!("{}", output);
         return Ok(());
     }
 
@@ -938,7 +962,7 @@ async fn run_extract(
         }
     }
 
-    if json_output {
+    let rendered = if json_output {
         let lang = match page.evaluate("document.documentElement.lang||''") {
             serde_json::Value::String(s) => s,
             _ => String::new(),
@@ -959,12 +983,62 @@ async fn run_extract(
             "meta": meta_obj,
             "elapsed_ms": elapsed_ms,
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        format!("{}\n", serde_json::to_string_pretty(&output)?)
     } else {
-        println!("{}", content);
+        format!("{}\n", content)
+    };
+
+    if cache_ttl > 0 {
+        cache_store(&cache_key, &rendered);
     }
+    print!("{}", rendered);
 
     Ok(())
+}
+
+/// Disk cache for rendered extract output, so an agent re-fetching the same URL within the
+/// TTL skips the whole browser run. Stored under <tmp>/kloakt-cache/<key>.cache as
+/// "<unix_ts>\n<output>". Best-effort: any IO error silently disables caching.
+fn cache_key_for(parts: &[&str]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+        0u8.hash(&mut h); // separator so ["a","b"] != ["ab"]
+    }
+    format!("{:016x}", h.finish())
+}
+
+fn cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("kloakt-cache")
+}
+
+fn cache_lookup(key: &str, ttl_secs: u64) -> Option<String> {
+    let path = cache_dir().join(format!("{}.cache", key));
+    let data = std::fs::read_to_string(&path).ok()?;
+    let (ts_line, body) = data.split_once('\n')?;
+    let ts: u64 = ts_line.trim().parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if now.saturating_sub(ts) <= ttl_secs {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn cache_store(key: &str, output: &str) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(dir.join(format!("{}.cache", key)), format!("{}\n{}", now, output));
 }
 
 /// Fetch and consult the site's robots.txt for `url_str`. Returns true (allowed) on any
