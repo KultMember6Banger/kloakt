@@ -34,6 +34,28 @@ jobs:
       - name: Clippy (informational)
         run: cargo clippy --workspace --locked
 
+  stealth:
+    # The `stealth` feature pulls in wreq + BoringSSL (boring-sys2), which needs cmake/go
+    # and won't build in many local environments. We `cargo check` it here so the
+    # stealth-gated code (TLS profile rotation, header injection) can't silently rot.
+    name: Rust (stealth feature)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # cmake + Go are preinstalled on ubuntu-latest, but pin Go explicitly for the
+      # BoringSSL build so a runner image change can't break it silently.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+
+      - name: Check (stealth)
+        run: cargo check --workspace --locked --features stealth
+
   python:
     name: Python MCP layer
     runs-on: ubuntu-latest
@@ -46,6 +68,9 @@ jobs:
 
       - name: Byte-compile modules
         run: python -m py_compile kloakt.py mcp_server.py
+
+      - name: Unit tests
+        run: python -m unittest test_kloakt.py -v
 
       - name: Build wheel
         run: |
