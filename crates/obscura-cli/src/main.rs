@@ -150,9 +150,9 @@ fn print_banner(port: u16) {
  | . \| | (_) | (_| |   <| |_
  |_|\_\_|\___/ \__,_|_|\_\\__|
 
-  Cloaked Headless Browser v0.2.0
+  Cloaked Headless Browser v{}
   CDP server: ws://127.0.0.1:{}/devtools/browser
-"#, port);
+"#, env!("CARGO_PKG_VERSION"), port);
 }
 
 #[tokio::main(flavor = "current_thread")]

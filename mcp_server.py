@@ -9,13 +9,13 @@ Usage:
 Add to .mcp.json or claude settings:
     "kloakt": {
         "command": "python3",
-        "args": ["/home/kultmember6banger/ai-stack/obscura/mcp_server.py"]
+        "args": ["/path/to/kloakt/mcp_server.py"]
     }
 """
 
 import json
 import sys
-from kloakt import extract, fetch, scrape
+from kloakt import extract, fetch, __version__
 
 
 TOOLS = [
@@ -123,7 +123,7 @@ def handle_request(request: dict) -> dict:
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "kloakt",
-                    "version": "0.1.0",
+                    "version": __version__,
                 },
             },
         }

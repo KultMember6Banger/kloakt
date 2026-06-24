@@ -10,6 +10,8 @@ import shutil
 from pathlib import Path
 from dataclasses import dataclass
 
+__version__ = "0.1.2"
+
 BINARY_LOCATIONS = [
     Path.home() / ".cargo" / "bin" / "kloakt",
     Path(__file__).parent / "target" / "release" / "kloakt",
@@ -61,7 +63,7 @@ def extract(
         delay: extra ms to wait after load for async content
         timeout: seconds before giving up
     """
-    cmd = [_find_binary(), "extract", url, "--format", format, "--json",
+    cmd = [_find_binary(), "extract", "--format", format, "--json",
            "--wait-until", wait_until]
     if main_only:
         cmd.append("--main")
@@ -73,13 +75,15 @@ def extract(
         cmd.extend(["--max-chars", str(max_chars)])
     if delay > 0:
         cmd.extend(["--delay", str(delay)])
+    # `--` ends option parsing: a URL beginning with '-' can't be misread as a flag.
+    cmd.extend(["--", url])
 
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout
     )
 
     if result.returncode != 0:
-        raise RuntimeError(f"obscura failed: {result.stderr.strip()}")
+        raise RuntimeError(f"kloakt failed: {result.stderr.strip()}")
 
     data = json.loads(result.stdout)
     return Page(
@@ -99,18 +103,19 @@ def fetch(
     timeout: int = 30,
 ) -> str:
     """Low-level fetch — returns raw output as string."""
-    cmd = [_find_binary(), "fetch", url, "--dump", dump, "--quiet"]
+    cmd = [_find_binary(), "fetch", "--dump", dump, "--quiet"]
     if eval_js:
         cmd.extend(["--eval", eval_js])
     if stealth:
         cmd.append("--stealth")
+    cmd.extend(["--", url])
 
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout
     )
 
     if result.returncode != 0:
-        raise RuntimeError(f"obscura failed: {result.stderr.strip()}")
+        raise RuntimeError(f"kloakt failed: {result.stderr.strip()}")
 
     return result.stdout.strip()
 
@@ -122,20 +127,21 @@ def scrape(
     timeout: int = 60,
 ) -> list[dict]:
     """Parallel scrape multiple URLs."""
-    cmd = [_find_binary(), "scrape"] + urls + [
-        "--concurrency", str(concurrency),
-        "--format", "json",
-        "--timeout", str(timeout),
-    ]
+    cmd = [_find_binary(), "scrape",
+           "--concurrency", str(concurrency),
+           "--format", "json",
+           "--timeout", str(timeout)]
     if eval_js:
         cmd.extend(["--eval", eval_js])
+    # `--` ends option parsing: URLs beginning with '-' can't be misread as flags.
+    cmd.extend(["--", *urls])
 
     result = subprocess.run(
         cmd, capture_output=True, text=True, timeout=timeout + 30
     )
 
     if result.returncode != 0:
-        raise RuntimeError(f"obscura failed: {result.stderr.strip()}")
+        raise RuntimeError(f"kloakt failed: {result.stderr.strip()}")
 
     data = json.loads(result.stdout)
     return data.get("results", [])

@@ -16,16 +16,16 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            name: obscura-x86_64-linux
+            name: kloakt-x86_64-linux
           - target: aarch64-apple-darwin
             os: macos-latest
-            name: obscura-aarch64-macos
+            name: kloakt-aarch64-macos
           - target: x86_64-apple-darwin
             os: macos-13
-            name: obscura-x86_64-macos
+            name: kloakt-x86_64-macos
           - target: x86_64-pc-windows-msvc
             os: windows-latest
-            name: obscura-x86_64-windows
+            name: kloakt-x86_64-windows
 
     runs-on: ${{ matrix.os }}
 
@@ -47,14 +47,14 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           cd target/${{ matrix.target }}/release
-          tar czf ../../../${{ matrix.name }}.tar.gz obscura
+          tar czf ../../../${{ matrix.name }}.tar.gz kloakt
           cd ../../..
 
       - name: Package (Windows)
         if: runner.os == 'Windows'
         run: |
           cd target/${{ matrix.target }}/release
-          7z a ../../../${{ matrix.name }}.zip obscura.exe
+          7z a ../../../${{ matrix.name }}.zip kloakt.exe
           cd ../../..
 
       - name: Upload
