@@ -127,6 +127,9 @@ enum Command {
 
         #[arg(long, help = r#"Extract structured fields as JSON. A JSON object mapping field -> CSS selector. Suffix a selector with [] for all matches, and with @attr for an attribute. e.g. '{"title":"h1","price":".price","links":"a[]@href"}'"#)]
         schema: Option<String>,
+
+        #[arg(long, value_name = "FILE", help = "Write captured network activity to a HAR file")]
+        har: Option<String>,
     },
 
 }
@@ -208,8 +211,8 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency, &format, timeout).await?;
         }
-        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema }) => {
-            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema).await?;
+        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har }) => {
+            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har).await?;
         }
         None => {
             print_banner(args.port);
@@ -747,6 +750,7 @@ async fn run_extract(
     max_chars: Option<usize>,
     delay_ms: u64,
     schema: Option<String>,
+    har: Option<String>,
 ) -> anyhow::Result<()> {
     let context = Arc::new(BrowserContext::with_options("extract".to_string(), None, stealth));
     let mut page = Page::new("extract-page".to_string(), context);
@@ -768,6 +772,13 @@ async fn run_extract(
 
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    if let Some(har_path) = har.as_deref() {
+        let har_json = build_har(&page);
+        std::fs::write(har_path, serde_json::to_string_pretty(&har_json)?)
+            .map_err(|e| anyhow::anyhow!("Failed to write HAR to {}: {}", har_path, e))?;
+        eprintln!("Wrote {} network entries to {}", page.network_events.len(), har_path);
     }
 
     // Structured field extraction (--schema): runs on the full DOM, before main_only strips it.
@@ -944,6 +955,67 @@ async fn run_extract(
     }
 
     Ok(())
+}
+
+/// Build a HAR 1.2 log from the page's captured network events.
+fn build_har(page: &Page) -> serde_json::Value {
+    fn headers_array(h: &std::collections::HashMap<String, String>) -> Vec<serde_json::Value> {
+        h.iter()
+            .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+            .collect()
+    }
+    let entries: Vec<serde_json::Value> = page
+        .network_events
+        .iter()
+        .map(|e| {
+            let mime = e
+                .response_headers
+                .get("content-type")
+                .cloned()
+                .unwrap_or_default();
+            serde_json::json!({
+                "startedDateTime": "1970-01-01T00:00:00.000Z",
+                "time": e.timestamp,
+                "request": {
+                    "method": e.method,
+                    "url": e.url,
+                    "httpVersion": "HTTP/1.1",
+                    "headers": headers_array(&e.headers),
+                    "queryString": [],
+                    "cookies": [],
+                    "headersSize": -1,
+                    "bodySize": -1,
+                },
+                "response": {
+                    "status": e.status,
+                    "statusText": "",
+                    "httpVersion": "HTTP/1.1",
+                    "headers": headers_array(&e.response_headers),
+                    "cookies": [],
+                    "content": { "size": e.body_size, "mimeType": mime },
+                    "redirectURL": "",
+                    "headersSize": -1,
+                    "bodySize": e.body_size,
+                },
+                "cache": {},
+                "timings": { "send": 0, "wait": 0, "receive": 0 },
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "kloakt", "version": env!("CARGO_PKG_VERSION") },
+            "pages": [{
+                "startedDateTime": "1970-01-01T00:00:00.000Z",
+                "id": "page_1",
+                "title": page.url_string(),
+                "pageTimings": {},
+            }],
+            "entries": entries,
+        }
+    })
 }
 
 /// Build a JS snippet that extracts a schema (field -> selector spec) into a JSON string.
