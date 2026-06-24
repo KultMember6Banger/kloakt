@@ -11,6 +11,36 @@ use tracing::{error, info, warn};
 use crate::dispatch::{self, CdpContext};
 use crate::types::CdpRequest;
 
+/// Returns true if the request head's `Host` header refers to loopback (or is absent).
+///
+/// This is the CDP port's primary access control: it runs arbitrary JavaScript
+/// (`Runtime.evaluate`), so a remote website must not be able to drive it through a
+/// victim's browser via DNS rebinding. Browsers always send the attacker's domain in the
+/// `Host` header, so rejecting non-loopback Host values blocks that attack. Absent Host
+/// (non-browser local clients) is allowed.
+fn host_is_local(request_head: &str, _port: u16) -> bool {
+    for line in request_head.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            break; // end of headers
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("host:") {
+            let host = rest.trim();
+            // Extract the hostname, ignoring an optional :port and IPv6 brackets.
+            let hostname = if let Some(stripped) = host.strip_prefix('[') {
+                stripped.split(']').next().unwrap_or("") // [::1] or [::1]:port
+            } else if let Some((h, _port)) = host.rsplit_once(':') {
+                h
+            } else {
+                host
+            };
+            return matches!(hostname, "127.0.0.1" | "localhost" | "::1");
+        }
+    }
+    true
+}
+
 /// Truncate a string to at most `max` bytes for logging, never splitting a multi-byte
 /// UTF-8 character. Plain `&s[..max]` panics on a non-char-boundary, which is reachable
 /// from untrusted network input on the error path.
@@ -530,19 +560,22 @@ async fn handle_connection(
     port: u16,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
 ) -> anyhow::Result<()> {
-    let mut buf = [0u8; 4];
-    stream.peek(&mut buf).await?;
+    // Peek the request head once, validate the Host header (DNS-rebinding guard), then route.
+    let mut peek_buf = [0u8; 2048];
+    let n = stream.peek(&mut peek_buf).await?;
+    let head = String::from_utf8_lossy(&peek_buf[..n]);
 
-    if &buf == b"GET " {
-        let mut peek_buf = [0u8; 1024];
-        let n = stream.peek(&mut peek_buf).await?;
-        let line = String::from_utf8_lossy(&peek_buf[..n]);
+    if !host_is_local(&head, port) {
+        warn!("Rejecting CDP connection: non-local Host header (possible DNS-rebinding attempt)");
+        return Ok(());
+    }
 
-        if line.contains("/json/version") {
+    if head.starts_with("GET ") {
+        if head.contains("/json/version") {
             return handle_http_json(stream, port, "version").await;
-        } else if line.contains("/json/list") || line.contains("/json\r\n") || line.contains("/json HTTP") {
+        } else if head.contains("/json/list") || head.contains("/json\r\n") || head.contains("/json HTTP") {
             return handle_http_json(stream, port, "list").await;
-        } else if line.contains("/json/protocol") {
+        } else if head.contains("/json/protocol") {
             return handle_http_json(stream, port, "protocol").await;
         }
     }
@@ -651,4 +684,36 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::host_is_local;
+
+    fn head(host_line: &str) -> String {
+        format!("GET /devtools/browser HTTP/1.1\r\n{}\r\nUpgrade: websocket\r\n\r\n", host_line)
+    }
+
+    #[test]
+    fn allows_loopback_hosts() {
+        assert!(host_is_local(&head("Host: 127.0.0.1:9222"), 9222));
+        assert!(host_is_local(&head("Host: localhost:9222"), 9222));
+        assert!(host_is_local(&head("Host: 127.0.0.1"), 9222));
+        assert!(host_is_local(&head("Host: [::1]:9222"), 9222));
+        assert!(host_is_local(&head("host: LOCALHOST:9222"), 9222)); // case-insensitive
+    }
+
+    #[test]
+    fn rejects_remote_hosts() {
+        // DNS-rebinding: a browser tricked into hitting the port sends the attacker's domain.
+        assert!(!host_is_local(&head("Host: evil.example.com"), 9222));
+        assert!(!host_is_local(&head("Host: evil.example.com:9222"), 9222));
+        assert!(!host_is_local(&head("Host: 10.0.0.5:9222"), 9222));
+        assert!(!host_is_local(&head("Host: attacker.localhost.evil.com"), 9222));
+    }
+
+    #[test]
+    fn allows_absent_host() {
+        // Non-browser local clients may omit Host; browsers never do, so this is safe.
+        assert!(host_is_local("GET /devtools/browser HTTP/1.0\r\n\r\n", 9222));
+    }
 }
