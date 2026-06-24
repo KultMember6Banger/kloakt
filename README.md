@@ -11,6 +11,8 @@
 
 Kloakt is a headless browser built for AI agents. It runs JavaScript via V8, extracts clean markdown from any page (including SPAs), and exposes tools via MCP for Claude Code and other AI systems.
 
+Beyond one-shot extraction it can drive **persistent, stateful sessions** (click, type, navigate — cookies *and* page/JS state persist across calls), emit an **accessibility/structure snapshot** as an agent-vision substitute, and capture **real screenshots** via system Chrome — 12 MCP tools in all.
+
 ### Why Kloakt?
 
 | Metric       | Kloakt       | Headless Chrome |
@@ -126,6 +128,42 @@ kloakt scrape url1 url2 url3 ... \
   --format json
 ```
 
+### Snapshot page structure (agent vision)
+
+```bash
+# Indexed accessibility/structure tree — tags, text, roles, what's clickable, visibility
+kloakt snapshot https://example.com
+
+# Only the actionable elements (links, buttons, inputs), with id/name/label for targeting
+kloakt snapshot https://example.com --interactive
+```
+
+kloakt has no rasterizer, so this is the lightweight "what's on the page and what can I act on" view for agents that work from structure rather than pixels.
+
+### Screenshot (via system Chrome)
+
+```bash
+# Real PNG — delegates to a locally-installed Chrome/Chromium/Edge
+kloakt screenshot https://example.com --output shot.png --width 1280 --height 800
+```
+
+### Persistent sessions
+
+Drive a named session whose cookies **and** page/JS state survive across separate
+invocations, backed by a running `kloakt serve` daemon:
+
+```bash
+kloakt serve --port 9222 &                        # start the daemon once
+
+kloakt session open shop --url https://example.com
+kloakt session snapshot shop --interactive        # see the page structure
+kloakt session type shop 'input[name=q]' 'hello'  # fill a field
+kloakt session click shop 'button[type=submit]'   # click an element
+kloakt session text shop                          # read the body text
+kloakt session eval shop 'document.title'         # run JS, get the value back
+kloakt session close shop                         # tear down (drops cookies + page)
+```
+
 ## Smart Extraction
 
 The `extract` command uses a multi-phase pipeline optimized for AI agents:
@@ -140,7 +178,10 @@ Works on static HTML, server-rendered pages, and pure client-side SPAs (React, V
 ## Python API
 
 ```python
-from kloakt import extract, extract_fields, fetch, scrape
+from kloakt import (
+    extract, extract_fields, fetch, scrape, search, crawl,
+    snapshot, screenshot, session_open, session_close,
+)
 
 # Extract clean markdown
 page = extract("https://example.com")
@@ -166,6 +207,20 @@ title = fetch("https://example.com", eval_js="document.title")
 
 # Parallel scrape
 results = scrape(["https://a.com", "https://b.com"], concurrency=5)
+
+# Discover links, or breadth-first crawl a small section of a site
+links = search("https://news.ycombinator.com", same_domain=True)
+pages = crawl("https://example.com", max_pages=5, max_depth=1)
+
+# Structure snapshot (agent vision) and a real screenshot via system Chrome
+snap = snapshot("https://example.com", interactive=True)
+screenshot("https://example.com", output="shot.png")
+
+# Persistent session — auto-starts a daemon if one isn't running; cookies + page
+# state persist across calls. (session_nav / _click / _type / _eval / _text / _snapshot)
+session_open("shop", url="https://example.com")
+# ... drive the page across calls ...
+session_close("shop")
 ```
 
 ## MCP Server (Claude Code)
@@ -183,7 +238,22 @@ Kloakt includes an MCP server for use as a Claude Code tool:
 }
 ```
 
-Exposes `kloakt_extract` and `kloakt_fetch` as native tools.
+Exposes 12 native tools:
+
+| Tool | What it does |
+|------|--------------|
+| `kloakt_extract` | Clean markdown, or structured fields via `schema` |
+| `kloakt_fetch` | Low-level fetch (html/text/links/markdown, or JS eval) |
+| `kloakt_scrape` | Many URLs in parallel |
+| `kloakt_search` | Discover outbound links on a page |
+| `kloakt_crawl` | Budget/depth-limited breadth-first crawl |
+| `kloakt_snapshot` | Accessibility/structure tree (agent vision) |
+| `kloakt_screenshot` | Real PNG via system Chrome |
+| `kloakt_session_open` | Open a persistent named session |
+| `kloakt_session_act` | navigate / click / type / eval within a session |
+| `kloakt_session_read` | Read a session's page as text or snapshot |
+| `kloakt_session_list` | List open sessions |
+| `kloakt_session_close` | Close a session (drops its cookies + page) |
 
 ## Puppeteer / Playwright
 
@@ -233,6 +303,9 @@ Enable with `--features stealth`.
 - `event.isTrusted = true` for dispatched events
 - Native function masking (`Function.prototype.toString()` → `[native code]`)
 - `navigator.webdriver = undefined`
+- Realistic `Accept-Language` + Client Hints (`Sec-CH-UA`) request headers
+- Per-session randomized `navigator.languages`
+- TLS fingerprint (JA3) rotation across Chrome 145 Linux / Windows / macOS profiles
 - 3,520 tracker domains blocked
 
 ## CLI Reference
@@ -294,6 +367,53 @@ This is also exposed through the MCP `kloakt_extract` tool via an optional `sche
 | `--eval` | — | JS expression per page |
 | `--format` | `json` | Output: `json` or `text` |
 
+### `kloakt snapshot <URL>`
+
+Emit an indexed accessibility/structure tree (always JSON) — an agent-vision substitute.
+Each node is compact: `i` (index), `tag`, `depth`, `vis` (visible), and when present `click`,
+`role`, `text`, `type`/`value`, `href`, `id`, `name`, `label`.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--interactive` | off | Only actionable elements (links, buttons, inputs) |
+| `--max-nodes` | `1500` | Cap on nodes emitted |
+| `--stealth` | off | Anti-detection mode |
+| `--delay` | `0` | Extra ms to wait after load |
+| `--wait-until` | `load` | Wait condition |
+
+### `kloakt screenshot <URL>`
+
+Capture a real PNG by delegating to a locally-installed Chrome/Chromium/Edge (kloakt has no
+rasterizer). Errors clearly if none is found; override detection with `--chrome <path>` or the
+`KLOAKT_CHROME` env var.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--output` | `screenshot.png` | Output PNG path |
+| `--width` | `1280` | Viewport width |
+| `--height` | `800` | Viewport height |
+| `--chrome` | auto-detect | Path to a Chrome/Chromium/Edge binary |
+
+### `kloakt session <COMMAND>`
+
+Drive a persistent, named session against a running `kloakt serve` daemon. Cookies **and**
+page/JS state survive across separate invocations (client state in `~/.kloakt/sessions/<name>.json`).
+
+| Command | Description |
+|---------|-------------|
+| `open <name> [--url URL] [--port]` | Open (or reattach to) a session and create a page |
+| `nav <name> <url>` | Navigate the session's page |
+| `eval <name> <expr>` | Evaluate a JS expression, print the JSON value |
+| `text <name>` | Print `document.body.innerText` |
+| `snapshot <name> [--interactive]` | Structure snapshot of the session's page |
+| `click <name> <selector>` | Click the first matching element |
+| `type <name> <selector> <text>` | Focus an element, set its value, fire input/change |
+| `list [--port]` | List open sessions on the daemon |
+| `close <name>` | Close the session (drops its pages + cookies) |
+
+> Multi-statement JS passed to `eval` returns `null` (the daemon evaluates a single
+> expression); wrap it in an IIFE — `(function(){ ...; return v })()` — to get a value back.
+
 ### `kloakt benchmark <URL...>`
 
 Measure load performance per URL — average/min/max load time, request count, bytes, and DOM
@@ -335,7 +455,8 @@ Full Chrome DevTools Protocol support for Puppeteer/Playwright compatibility.
 
 | Domain | Methods |
 |--------|---------|
-| **Target** | createTarget, closeTarget, attachToTarget, createBrowserContext, disposeBrowserContext |
+| **Session** | open, close, list — named, persistent browser contexts that keep cookies alive |
+| **Target** | createTarget (`browserContextName` binds a page to a session), closeTarget, attachToTarget, createBrowserContext, disposeBrowserContext |
 | **Page** | navigate, getFrameTree, addScriptToEvaluateOnNewDocument, lifecycleEvents |
 | **Runtime** | evaluate, callFunctionOn, getProperties, addBinding |
 | **DOM** | getDocument, querySelector, querySelectorAll, getOuterHTML, resolveNode |
