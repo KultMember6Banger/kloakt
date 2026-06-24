@@ -79,7 +79,7 @@ pub async fn start_with_options(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(&addr).await?;
 
-    info!("Obscura CDP server listening on ws://127.0.0.1:{}", port);
+    info!("Kloakt CDP server listening on ws://127.0.0.1:{}", port);
     info!(
         "DevTools endpoint: ws://127.0.0.1:{}/devtools/browser",
         port
@@ -527,9 +527,9 @@ fn fast_path_response(text: &str) -> Option<String> {
         "Browser.getVersion" => {
             Some(json!({
                 "protocolVersion": "1.3",
-                "product": "Obscura/0.1.0",
+                "product": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
                 "revision": "0",
-                "userAgent": "Obscura/0.1.0",
+                "userAgent": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
                 "jsVersion": "V8",
             }))
         }
@@ -655,9 +655,9 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
 
     let body = match endpoint {
         "version" => serde_json::to_string_pretty(&json!({
-            "Browser": "Obscura/0.1.0",
+            "Browser": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
             "Protocol-Version": "1.3",
-            "User-Agent": "Obscura/0.1.0 (Headless Browser)",
+            "User-Agent": concat!("Kloakt/", env!("CARGO_PKG_VERSION"), " (Headless Browser)"),
             "V8-Version": "N/A",
             "WebKit-Version": "N/A",
             "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/browser", port),
