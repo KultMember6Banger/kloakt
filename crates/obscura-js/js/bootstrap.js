@@ -95,6 +95,15 @@ function _getFp() {
   ];
   const idx = Math.floor(_fpRand(42) * gpuPool.length);
   const screenPool = [[1920,1080],[2560,1440],[1366,768],[1536,864],[1440,900],[1680,1050],[1280,720],[3840,2160]];
+  const langPool = [
+    ["en-US","en"],
+    ["en-GB","en"],
+    ["en-CA","en"],
+    ["en-AU","en"],
+    ["en-US","en","es"],
+    ["en"],
+  ];
+  const languages = langPool[Math.floor(_fpRand(700) * langPool.length)];
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
   let cfp = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUg';
   for (let i = 0; i < 40; i++) cfp += chars[Math.floor(_fpRand(500 + i) * 64)];
@@ -110,6 +119,7 @@ function _getFp() {
     batteryCharging: _fpRand(201) > 0.3,
     screen: screenPool[Math.floor(_fpRand(300) * screenPool.length)],
     canvasFingerprint: cfp,
+    languages: languages,
   };
   return _fpCache;
 }
@@ -1007,7 +1017,15 @@ function _registerIframe(iframeEl) {
 globalThis.navigator = {
   get userAgent() { return globalThis.__obscura_ua || "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/145.0.0.0 Safari/537.36"; },
   get appVersion() { return this.userAgent.replace('Mozilla/', ''); },
-  language: "en-US", languages: ["en-US","en"], platform: "Linux x86_64",
+  get languages() {
+    try { const l = _fp('languages'); if (Array.isArray(l) && l.length) return l.slice(); } catch(e) {}
+    return ["en-US","en"];
+  },
+  get language() {
+    try { const l = _fp('languages'); if (Array.isArray(l) && l.length) return l[0]; } catch(e) {}
+    return "en-US";
+  },
+  platform: "Linux x86_64",
   onLine: true, cookieEnabled: true, hardwareConcurrency: 8,
   maxTouchPoints: 0,
   vendor: "Google Inc.", product: "Gecko", productSub: "20030107",

@@ -2,6 +2,12 @@
 name = "obscura-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Kloakt: a cloaked headless browser for AI agents — stealth TLS, V8 JavaScript, smart markdown extraction, SPA fallback, and an MCP/CDP server. Installs the `kloakt` binary."
+keywords = ["headless", "browser", "scraping", "mcp", "ai-agent"]
+categories = ["command-line-utilities", "web-programming"]
+readme = "../../README.md"
 
 [[bin]]
 name = "kloakt"
@@ -22,6 +28,8 @@ obscura-dom = { workspace = true }
 obscura-net = { workspace = true }
 obscura-js = { workspace = true }
 tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+futures-util = { workspace = true }
 clap = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

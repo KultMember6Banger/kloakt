@@ -2,6 +2,12 @@
 name = "obscura-net"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "HTTP fetching layer for Kloakt with optional stealth TLS fingerprinting (anti-detection) for the cloaked headless browser."
+keywords = ["http", "tls", "stealth", "fingerprint", "scraping"]
+categories = ["network-programming", "web-programming::http-client"]
+readme = "../../README.md"
 
 [features]
 default = []

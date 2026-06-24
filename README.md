@@ -24,6 +24,43 @@ Kloakt is a headless browser built for AI agents. It runs JavaScript via V8, ext
 
 ## Install
 
+### Prebuilt binary (recommended)
+
+One-line install (Linux & macOS). Downloads the right binary for your OS/arch from the latest GitHub Release and installs it to `~/.local/bin` (or `/usr/local/bin` when run as root):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/KultMember6Banger/kloakt/main/install.sh | sh
+```
+
+You can pin a version or override the install dir:
+
+```bash
+KLOAKT_VERSION=v0.1.2 INSTALL_DIR=/usr/local/bin \
+  sh -c "$(curl -fsSL https://raw.githubusercontent.com/KultMember6Banger/kloakt/main/install.sh)"
+```
+
+Windows: download `kloakt-x86_64-windows.zip` from the [Releases page](https://github.com/KultMember6Banger/kloakt/releases) and extract `kloakt.exe` onto your `PATH`.
+
+### Homebrew (macOS)
+
+```bash
+brew install KultMember6Banger/kloakt/kloakt
+# or, from a local checkout:
+brew install --formula ./Formula/kloakt.rb
+```
+
+(Until a dedicated tap exists, `brew tap KultMember6Banger/kloakt https://github.com/KultMember6Banger/kloakt` then `brew install kloakt`.)
+
+### cargo install
+
+Builds the CLI from crates.io (requires Rust toolchain; first build compiles V8, ~5 min):
+
+```bash
+cargo install obscura-cli
+```
+
+This installs the `kloakt` binary. To build with stealth mode, add `--features stealth`.
+
 ### Build from source
 
 ```bash
