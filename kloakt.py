@@ -4,6 +4,8 @@ Provides a clean API for AI agents to fetch, extract, and interact with web page
 Requires the kloakt binary to be built and on PATH or at a known location.
 """
 
+from __future__ import annotations
+
 import json
 import subprocess
 import shutil
