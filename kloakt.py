@@ -97,6 +97,47 @@ def extract(
     )
 
 
+def extract_fields(
+    url: str,
+    schema: dict | str,
+    stealth: bool = False,
+    wait_until: str = "load",
+    delay: int = 0,
+    timeout: int = 30,
+) -> dict:
+    """Extract structured fields from a page via CSS selectors.
+
+    Args:
+        url: page URL
+        schema: dict mapping field name -> selector spec. A spec is a CSS selector,
+            optionally suffixed with `[]` (return all matches as a list) and/or `@attr`
+            (return an attribute instead of text). e.g.
+            {"title": "h1", "prices": ".price[]", "links": "a[]@href"}
+        stealth: enable anti-detection
+        wait_until: load, domcontentloaded, or networkidle0
+        delay: extra ms to wait after load for async content
+        timeout: seconds before giving up
+
+    Returns: {"url": ..., "data": {field: value, ...}, "elapsed_ms": ...}
+    """
+    schema_json = json.dumps(schema) if isinstance(schema, dict) else schema
+    cmd = [_find_binary(), "extract", "--wait-until", wait_until, "--schema", schema_json]
+    if stealth:
+        cmd.append("--stealth")
+    if delay > 0:
+        cmd.extend(["--delay", str(delay)])
+    cmd.extend(["--", url])
+
+    result = subprocess.run(
+        cmd, capture_output=True, text=True, timeout=timeout
+    )
+
+    if result.returncode != 0:
+        raise RuntimeError(f"kloakt failed: {result.stderr.strip()}")
+
+    return json.loads(result.stdout)
+
+
 def fetch(
     url: str,
     dump: str = "text",
