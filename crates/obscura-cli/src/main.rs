@@ -135,6 +135,20 @@ enum Command {
         cache_ttl: u64,
     },
 
+    /// Measure load performance for one or more URLs (time, requests, bytes, DOM size).
+    Benchmark {
+        urls: Vec<String>,
+
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u64).range(1..), help = "Runs per URL (reports the average)")]
+        runs: u64,
+
+        #[arg(long, help = "Emit JSON instead of a table")]
+        json: bool,
+
+        #[arg(long, default_value = "load", help = "load, domcontentloaded, or networkidle0")]
+        wait_until: String,
+    },
+
 }
 
 
@@ -218,6 +232,9 @@ async fn main() -> anyhow::Result<()> {
         }
         Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har, cache_ttl }) => {
             run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har, obey_robots, cache_ttl).await?;
+        }
+        Some(Command::Benchmark { urls, runs, json, wait_until }) => {
+            run_benchmark(urls, runs, json, &wait_until).await?;
         }
         None => {
             print_banner(args.port);
@@ -1039,6 +1056,98 @@ fn cache_store(key: &str, output: &str) {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     let _ = std::fs::write(dir.join(format!("{}.cache", key)), format!("{}\n{}", now, output));
+}
+
+/// One measured load of a URL: timing plus cheap "cost" proxies (requests, bytes, DOM size).
+struct BenchSample {
+    load_ms: u128,
+    requests: usize,
+    bytes: usize,
+    dom_nodes: u64,
+}
+
+async fn bench_one(url_str: &str, wait_until: &str) -> anyhow::Result<BenchSample> {
+    let context = Arc::new(BrowserContext::with_options("bench".to_string(), None, false));
+    let mut page = Page::new("bench-page".to_string(), context);
+    let wait_condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
+    let start = Instant::now();
+    page.navigate_with_wait(url_str, wait_condition)
+        .await
+        .map_err(|e| anyhow::anyhow!("Failed to navigate to {}: {}", url_str, e))?;
+    let load_ms = start.elapsed().as_millis();
+    let dom_nodes = match page.evaluate("document.getElementsByTagName('*').length") {
+        // JS numbers come back as floats (e.g. 12.0), so fall back to as_f64.
+        serde_json::Value::Number(n) => n.as_u64().or_else(|| n.as_f64().map(|f| f as u64)).unwrap_or(0),
+        serde_json::Value::String(s) => s.trim().parse().unwrap_or(0),
+        _ => 0,
+    };
+    let requests = page.network_events.len();
+    let bytes = page.network_events.iter().map(|e| e.body_size).sum();
+    Ok(BenchSample { load_ms, requests, bytes, dom_nodes })
+}
+
+async fn run_benchmark(urls: Vec<String>, runs: u64, json: bool, wait_until: &str) -> anyhow::Result<()> {
+    if urls.is_empty() {
+        anyhow::bail!("benchmark requires at least one URL");
+    }
+    let mut results = Vec::new();
+    for url in &urls {
+        let mut samples = Vec::new();
+        let mut error: Option<String> = None;
+        for _ in 0..runs {
+            match bench_one(url, wait_until).await {
+                Ok(s) => samples.push(s),
+                Err(e) => { error = Some(e.to_string()); break; }
+            }
+        }
+        if let Some(err) = error {
+            results.push(serde_json::json!({ "url": url, "error": err }));
+            continue;
+        }
+        let n = samples.len() as u128;
+        let avg_ms = samples.iter().map(|s| s.load_ms).sum::<u128>() / n.max(1);
+        let min_ms = samples.iter().map(|s| s.load_ms).min().unwrap_or(0);
+        let max_ms = samples.iter().map(|s| s.load_ms).max().unwrap_or(0);
+        let last = samples.last().unwrap();
+        results.push(serde_json::json!({
+            "url": url,
+            "runs": samples.len(),
+            "avg_load_ms": avg_ms,
+            "min_load_ms": min_ms,
+            "max_load_ms": max_ms,
+            "requests": last.requests,
+            "bytes": last.bytes,
+            "dom_nodes": last.dom_nodes,
+        }));
+    }
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "results": results }))?);
+    } else {
+        println!("{:<45} {:>9} {:>5} {:>5} {:>8} {:>6} {:>8}", "URL", "avg(ms)", "min", "max", "reqs", "nodes", "bytes");
+        for r in &results {
+            let url = r["url"].as_str().unwrap_or("?");
+            let short: String = if url.chars().count() > 44 {
+                format!("{}…", url.chars().take(43).collect::<String>())
+            } else {
+                url.to_string()
+            };
+            if let Some(err) = r.get("error").and_then(|v| v.as_str()) {
+                println!("{:<45} ERROR: {}", short, err);
+            } else {
+                println!("{:<45} {:>9} {:>5} {:>5} {:>8} {:>6} {:>8}",
+                    short,
+                    r["avg_load_ms"].as_u64().unwrap_or(0),
+                    r["min_load_ms"].as_u64().unwrap_or(0),
+                    r["max_load_ms"].as_u64().unwrap_or(0),
+                    r["requests"].as_u64().unwrap_or(0),
+                    r["dom_nodes"].as_u64().unwrap_or(0),
+                    r["bytes"].as_u64().unwrap_or(0),
+                );
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Fetch and consult the site's robots.txt for `url_str`. Returns true (allowed) on any
