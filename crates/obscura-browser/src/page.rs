@@ -39,6 +39,8 @@ pub struct Page {
     pub intercept_enabled: bool,
     pub intercept_block_patterns: Vec<String>,
     intercept_tx: Option<tokio::sync::mpsc::UnboundedSender<obscura_js::ops::InterceptedRequest>>,
+    /// Max time to wait for a `networkidle` condition. Default 5s; overridable from `--wait`.
+    wait_timeout_ms: u64,
     #[cfg(feature = "stealth")]
     pub stealth_client: Option<Arc<StealthHttpClient>>,
 }
@@ -74,8 +76,16 @@ impl Page {
             intercept_enabled: false,
             intercept_block_patterns: Vec::new(),
             intercept_tx: None,
+            wait_timeout_ms: 5000,
             #[cfg(feature = "stealth")]
             stealth_client,
+        }
+    }
+
+    /// Override the `networkidle` wait timeout (from the CLI `--wait` flag).
+    pub fn set_wait_timeout_secs(&mut self, secs: u64) {
+        if secs > 0 {
+            self.wait_timeout_ms = secs.saturating_mul(1000);
         }
     }
 
@@ -598,14 +608,23 @@ impl Page {
                 _ => 0,
             };
 
-            let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(5);
+            let deadline = tokio::time::Instant::now()
+                + tokio::time::Duration::from_millis(self.wait_timeout_ms);
             let mut idle_since: Option<tokio::time::Instant> = None;
+            // Track the count of requests ever started: if it climbs during the quiet
+            // window (e.g. a setTimeout-deferred fetch finally fires), we are not idle and
+            // must reset the timer — this is the fix for resolving too early.
+            let mut last_started = self.http_client.total_requests_started();
 
             loop {
                 let active = self.http_client.active_requests();
+                let started = self.http_client.total_requests_started();
                 let now = tokio::time::Instant::now();
 
-                if active <= threshold {
+                let new_request_fired = started != last_started;
+                last_started = started;
+
+                if active <= threshold && !new_request_fired {
                     if idle_since.is_none() {
                         idle_since = Some(now);
                     }

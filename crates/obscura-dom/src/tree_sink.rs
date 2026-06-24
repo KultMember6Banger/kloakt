@@ -150,9 +150,14 @@ impl TreeSink for DomTree {
     fn add_attrs_if_missing(&self, target: &NodeId, attrs: Vec<HtmlAttribute>) {
         self.with_node_mut(*target, |node| {
             if let NodeData::Element { attrs: existing, .. } = &mut node.data {
+                // Build the set of existing names once (O(n)) rather than rescanning the
+                // whole attribute list for each incoming attr (was O(n*m), quadratic on
+                // adversarial elements with thousands of attributes).
+                let mut seen: std::collections::HashSet<QualName> =
+                    existing.iter().map(|a| a.name.clone()).collect();
                 for attr in attrs {
-                    let dominated = existing.iter().any(|a| a.name == attr.name);
-                    if !dominated {
+                    // insert() returns false if the name was already present → skip it.
+                    if seen.insert(attr.name.clone()) {
                         existing.push(Attribute {
                             name: attr.name,
                             value: attr.value.to_string(),

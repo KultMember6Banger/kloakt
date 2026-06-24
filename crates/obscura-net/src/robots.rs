@@ -53,67 +53,52 @@ impl Default for RobotsCache {
 }
 
 fn parse_robots_txt(body: &str, our_agent: &str) -> RobotsRules {
-    let our_agent_lower = our_agent.to_lowercase();
+    let our = our_agent.to_lowercase();
     let mut disallowed = Vec::new();
     let mut allowed = Vec::new();
-    let mut in_matching_section = false;
-    let mut found_specific = false;
+
+    // A group is one-or-more consecutive User-agent lines followed by rule lines. The group
+    // applies if ANY of its user-agents matches us (so `User-agent: *` + `User-agent: Yandex`
+    // heading the same block still applies to us via `*`). A User-agent line that follows
+    // rule lines begins a new group.
+    let mut group_applies = false;
+    let mut started_rules = false;
 
     for line in body.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
             continue;
         }
+        let (key, value) = match line.split_once(':') {
+            Some((k, v)) => (k.trim().to_lowercase(), v.trim().to_string()),
+            None => continue,
+        };
 
-        if let Some((key, value)) = line.split_once(':') {
-            let key = key.trim().to_lowercase();
-            let value = value.trim();
-
-            match key.as_str() {
-                "user-agent" => {
-                    let agent = value.to_lowercase();
-                    in_matching_section = agent == "*"
-                        || our_agent_lower.contains(&agent)
-                        || agent.contains(&our_agent_lower);
-                    if agent != "*" && in_matching_section {
-                        found_specific = true;
-                    }
+        match key.as_str() {
+            "user-agent" => {
+                if started_rules {
+                    // New group begins.
+                    group_applies = false;
+                    started_rules = false;
                 }
-                "disallow" if in_matching_section && !value.is_empty() => {
-                    disallowed.push(value.to_string());
-                }
-                "allow" if in_matching_section && !value.is_empty() => {
-                    allowed.push(value.to_string());
-                }
-                _ => {}
-            }
-        }
-    }
-
-    if !found_specific {
-        disallowed.clear();
-        allowed.clear();
-        in_matching_section = false;
-
-        for line in body.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') { continue; }
-            if let Some((key, value)) = line.split_once(':') {
-                let key = key.trim().to_lowercase();
-                let value = value.trim();
-                match key.as_str() {
-                    "user-agent" => {
-                        in_matching_section = value.trim() == "*";
-                    }
-                    "disallow" if in_matching_section && !value.is_empty() => {
-                        disallowed.push(value.to_string());
-                    }
-                    "allow" if in_matching_section && !value.is_empty() => {
-                        allowed.push(value.to_string());
-                    }
-                    _ => {}
+                let agent = value.to_lowercase();
+                if agent == "*" || our.contains(&agent) || agent.contains(&our) {
+                    group_applies = true;
                 }
             }
+            "disallow" => {
+                started_rules = true;
+                if group_applies && !value.is_empty() {
+                    disallowed.push(value);
+                }
+            }
+            "allow" => {
+                started_rules = true;
+                if group_applies && !value.is_empty() {
+                    allowed.push(value);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -150,6 +135,28 @@ mod tests {
     fn test_no_rules_means_allowed() {
         let cache = RobotsCache::new();
         assert!(cache.is_allowed("unknown.com", "/anything"));
+    }
+
+    #[test]
+    fn test_multiple_user_agents_one_group() {
+        // Two consecutive User-agent lines (the Google robots.txt shape) head one rule block;
+        // the rules must apply to us via the '*' line even though 'Yandex' doesn't match.
+        let body = "User-agent: *\nUser-agent: Yandex\nDisallow: /search\nAllow: /search/about\n";
+        let cache = RobotsCache::new();
+        cache.parse_and_store("example.com", body, "kloakt");
+        assert!(!cache.is_allowed("example.com", "/search"));
+        assert!(cache.is_allowed("example.com", "/search/about"));
+        assert!(cache.is_allowed("example.com", "/other"));
+    }
+
+    #[test]
+    fn test_specific_group_not_applied_to_us() {
+        // A Googlebot-only group must not affect a different crawler.
+        let body = "User-agent: Googlebot\nDisallow: /no-bots\n\nUser-agent: *\nDisallow: /everyone\n";
+        let cache = RobotsCache::new();
+        cache.parse_and_store("example.com", body, "kloakt");
+        assert!(cache.is_allowed("example.com", "/no-bots"));
+        assert!(!cache.is_allowed("example.com", "/everyone"));
     }
 
     #[test]

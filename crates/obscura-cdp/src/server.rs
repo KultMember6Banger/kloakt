@@ -11,6 +11,50 @@ use tracing::{error, info, warn};
 use crate::dispatch::{self, CdpContext};
 use crate::types::CdpRequest;
 
+/// Returns true if the request head's `Host` header refers to loopback (or is absent).
+///
+/// This is the CDP port's primary access control: it runs arbitrary JavaScript
+/// (`Runtime.evaluate`), so a remote website must not be able to drive it through a
+/// victim's browser via DNS rebinding. Browsers always send the attacker's domain in the
+/// `Host` header, so rejecting non-loopback Host values blocks that attack. Absent Host
+/// (non-browser local clients) is allowed.
+fn host_is_local(request_head: &str, _port: u16) -> bool {
+    for line in request_head.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            break; // end of headers
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(rest) = lower.strip_prefix("host:") {
+            let host = rest.trim();
+            // Extract the hostname, ignoring an optional :port and IPv6 brackets.
+            let hostname = if let Some(stripped) = host.strip_prefix('[') {
+                stripped.split(']').next().unwrap_or("") // [::1] or [::1]:port
+            } else if let Some((h, _port)) = host.rsplit_once(':') {
+                h
+            } else {
+                host
+            };
+            return matches!(hostname, "127.0.0.1" | "localhost" | "::1");
+        }
+    }
+    true
+}
+
+/// Truncate a string to at most `max` bytes for logging, never splitting a multi-byte
+/// UTF-8 character. Plain `&s[..max]` panics on a non-char-boundary, which is reachable
+/// from untrusted network input on the error path.
+fn truncate_for_log(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 struct CdpMessage {
     text: String,
     reply_tx: mpsc::UnboundedSender<String>,
@@ -35,10 +79,15 @@ pub async fn start_with_options(
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
     let listener = TcpListener::bind(&addr).await?;
 
-    info!("Obscura CDP server listening on ws://127.0.0.1:{}", port);
+    // Unguessable per-session token embedded in the WebSocket path (Chrome convention).
+    // Clients discover it via /json/version; a WS upgrade without it is rejected. Together
+    // with the Host-header check this gates the arbitrary-JS CDP port.
+    let token: std::sync::Arc<str> = uuid::Uuid::new_v4().to_string().into();
+
+    info!("Kloakt CDP server listening on ws://127.0.0.1:{}", port);
     info!(
-        "DevTools endpoint: ws://127.0.0.1:{}/devtools/browser",
-        port
+        "DevTools endpoint: ws://127.0.0.1:{}/devtools/browser/{}",
+        port, token
     );
 
     let local = tokio::task::LocalSet::new();
@@ -53,8 +102,9 @@ pub async fn start_with_options(
                     Ok((stream, peer_addr)) => {
                         info!("New connection from {}", peer_addr);
                         let tx = msg_tx.clone();
+                        let token = token.clone();
                         tokio::task::spawn_local(async move {
-                            if let Err(e) = handle_connection(stream, port, tx).await {
+                            if let Err(e) = handle_connection(stream, port, tx, &token).await {
                                 if !format!("{}", e).contains("close") {
                                     error!("Connection error from {}: {}", peer_addr, e);
                                 }
@@ -88,7 +138,12 @@ async fn cdp_processor(
                 );
             }
             ServerMessage::Cdp(cdp_msg) => {
-                let is_navigation = cdp_msg.text.contains("Page.navigate");
+                // Dispatch on the parsed JSON method, not a substring of the raw text — a
+                // params value containing "Page.navigate"/"Fetch." must not misroute.
+                let method = serde_json::from_str::<CdpRequest>(&cdp_msg.text)
+                    .map(|r| r.method)
+                    .unwrap_or_default();
+                let is_navigation = method == "Page.navigate";
                 let has_interception = ctx.fetch_intercept.enabled;
 
                 if is_navigation && has_interception {
@@ -97,7 +152,7 @@ async fn cdp_processor(
                         &mut intercept_rx, &mut intercepted_paused,
                     ).await;
                 } else {
-                    if cdp_msg.text.contains("Fetch.") {
+                    if method.starts_with("Fetch.") {
                         handle_fetch_resolution(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx, &mut intercepted_paused);
                     }
                     process_cdp_message(&cdp_msg.text, &mut ctx, &cdp_msg.reply_tx).await;
@@ -122,9 +177,23 @@ fn handle_fetch_resolution(
         if let Some(resolver) = intercepted_paused.remove(request_id) {
             tracing::info!("INTERCEPTION resolved: {}", request_id);
             let resolution = match method {
-                "Fetch.continueRequest" => obscura_js::ops::InterceptResolution::Continue {
-                    url: None, method: None, headers: None, body: None,
-                },
+                "Fetch.continueRequest" => {
+                    // Apply any overrides the client supplied (CDP Fetch.continueRequest).
+                    let url = req.params.get("url").and_then(|v| v.as_str()).map(String::from);
+                    let new_method = req.params.get("method").and_then(|v| v.as_str()).map(String::from);
+                    let headers = req.params.get("headers").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|h| Some((
+                                h.get("name")?.as_str()?.to_string(),
+                                h.get("value")?.as_str()?.to_string(),
+                            )))
+                            .collect::<std::collections::HashMap<String, String>>()
+                    });
+                    // postData is base64-encoded per CDP; decode best-effort to a string body.
+                    let body = req.params.get("postData").and_then(|v| v.as_str())
+                        .map(decode_base64);
+                    obscura_js::ops::InterceptResolution::Continue { url, method: new_method, headers, body }
+                }
                 "Fetch.fulfillRequest" => {
                     let status = req.params.get("responseCode").and_then(|v| v.as_u64()).unwrap_or(200) as u16;
                     let raw_body = req.params.get("body").and_then(|v| v.as_str()).unwrap_or("");
@@ -301,7 +370,7 @@ async fn process_with_interception(
                     "sessionId": session_for_events,
                 });
                 let event_str = event_json.to_string();
-                tracing::info!("INTERCEPTION event JSON: {}", &event_str[..event_str.len().min(300)]);
+                tracing::info!("INTERCEPTION event JSON: {}", truncate_for_log(&event_str, 300));
                 let _ = reply_tx.send(event_str);
                 intercepted_paused.insert(intercepted.request_id.clone(), intercepted.resolver);
                 tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -396,7 +465,7 @@ async fn process_cdp_message(
     let req: CdpRequest = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
-            warn!("Invalid CDP: {}: {}", e, &text[..text.len().min(200)]);
+            warn!("Invalid CDP: {}: {}", e, truncate_for_log(text, 200));
             return;
         }
     };
@@ -483,9 +552,9 @@ fn fast_path_response(text: &str) -> Option<String> {
         "Browser.getVersion" => {
             Some(json!({
                 "protocolVersion": "1.3",
-                "product": "Obscura/0.1.0",
+                "product": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
                 "revision": "0",
-                "userAgent": "Obscura/0.1.0",
+                "userAgent": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
                 "jsVersion": "V8",
             }))
         }
@@ -515,22 +584,33 @@ async fn handle_connection(
     stream: TcpStream,
     port: u16,
     msg_tx: mpsc::UnboundedSender<ServerMessage>,
+    token: &str,
 ) -> anyhow::Result<()> {
-    let mut buf = [0u8; 4];
-    stream.peek(&mut buf).await?;
+    // Peek the request head once, validate the Host header (DNS-rebinding guard), then route.
+    let mut peek_buf = [0u8; 2048];
+    let n = stream.peek(&mut peek_buf).await?;
+    let head = String::from_utf8_lossy(&peek_buf[..n]);
 
-    if &buf == b"GET " {
-        let mut peek_buf = [0u8; 1024];
-        let n = stream.peek(&mut peek_buf).await?;
-        let line = String::from_utf8_lossy(&peek_buf[..n]);
+    if !host_is_local(&head, port) {
+        warn!("Rejecting CDP connection: non-local Host header (possible DNS-rebinding attempt)");
+        return Ok(());
+    }
 
-        if line.contains("/json/version") {
-            return handle_http_json(stream, port, "version").await;
-        } else if line.contains("/json/list") || line.contains("/json\r\n") || line.contains("/json HTTP") {
-            return handle_http_json(stream, port, "list").await;
-        } else if line.contains("/json/protocol") {
-            return handle_http_json(stream, port, "protocol").await;
+    if head.starts_with("GET ") {
+        // The /json discovery endpoints are unauthenticated (they only reveal the token URL).
+        if head.contains("/json/version") {
+            return handle_http_json(stream, port, "version", token).await;
+        } else if head.contains("/json/list") || head.contains("/json\r\n") || head.contains("/json HTTP") {
+            return handle_http_json(stream, port, "list", token).await;
+        } else if head.contains("/json/protocol") {
+            return handle_http_json(stream, port, "protocol", token).await;
         }
+    }
+
+    // WebSocket upgrade: require the session token in the request path.
+    if !head.contains(token) {
+        warn!("Rejecting CDP WebSocket: missing or invalid session token");
+        return Ok(());
     }
 
     let ws_stream = tokio_tungstenite::accept_async(stream).await?;
@@ -543,7 +623,7 @@ async fn handle_connection(
         reply_tx: reply_tx.clone(),
     });
     if let Some(init_msg) = reply_rx.recv().await {
-        tracing::debug!("Connection init: {}", &init_msg[..init_msg.len().min(100)]);
+        tracing::debug!("Connection init: {}", truncate_for_log(&init_msg, 100));
     }
 
     let send_task = tokio::task::spawn_local(async move {
@@ -568,14 +648,16 @@ async fn handle_connection(
 
         match msg {
             Message::Text(text) => {
-                if text.contains("\"Browser.close\"") {
-                    if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                // Match the parsed method, not a raw substring (a URL/param containing
+                // "Browser.close" must not tear down the connection).
+                if let Ok(req) = serde_json::from_str::<CdpRequest>(&text) {
+                    if req.method == "Browser.close" {
                         let resp = crate::types::CdpResponse::success(req.id, json!({}), None);
                         if let Ok(json) = serde_json::to_string(&resp) {
                             let _ = reply_tx.send(json);
                         }
+                        break;
                     }
-                    break;
                 }
 
                 if let Some(resp) = fast_path_response(&text) {
@@ -599,7 +681,7 @@ async fn handle_connection(
     Ok(())
 }
 
-async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyhow::Result<()> {
+async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str, token: &str) -> anyhow::Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let mut stream = stream;
@@ -608,12 +690,12 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
 
     let body = match endpoint {
         "version" => serde_json::to_string_pretty(&json!({
-            "Browser": "Obscura/0.1.0",
+            "Browser": concat!("Kloakt/", env!("CARGO_PKG_VERSION")),
             "Protocol-Version": "1.3",
-            "User-Agent": "Obscura/0.1.0 (Headless Browser)",
+            "User-Agent": concat!("Kloakt/", env!("CARGO_PKG_VERSION"), " (Headless Browser)"),
             "V8-Version": "N/A",
             "WebKit-Version": "N/A",
-            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/browser", port),
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/browser/{}", port, token),
         }))?,
         "list" => serde_json::to_string_pretty(&json!([{
             "description": "",
@@ -622,7 +704,7 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
             "title": "",
             "type": "page",
             "url": "about:blank",
-            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/page-1", port),
+            "webSocketDebuggerUrl": format!("ws://127.0.0.1:{}/devtools/page/page-1/{}", port, token),
         }]))?,
         "protocol" => {
             serde_json::to_string_pretty(&json!({ "version": { "major": "1", "minor": "3" } }))?
@@ -637,4 +719,36 @@ async fn handle_http_json(stream: TcpStream, port: u16, endpoint: &str) -> anyho
     stream.write_all(resp.as_bytes()).await?;
     stream.flush().await?;
     Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::host_is_local;
+
+    fn head(host_line: &str) -> String {
+        format!("GET /devtools/browser HTTP/1.1\r\n{}\r\nUpgrade: websocket\r\n\r\n", host_line)
+    }
+
+    #[test]
+    fn allows_loopback_hosts() {
+        assert!(host_is_local(&head("Host: 127.0.0.1:9222"), 9222));
+        assert!(host_is_local(&head("Host: localhost:9222"), 9222));
+        assert!(host_is_local(&head("Host: 127.0.0.1"), 9222));
+        assert!(host_is_local(&head("Host: [::1]:9222"), 9222));
+        assert!(host_is_local(&head("host: LOCALHOST:9222"), 9222)); // case-insensitive
+    }
+
+    #[test]
+    fn rejects_remote_hosts() {
+        // DNS-rebinding: a browser tricked into hitting the port sends the attacker's domain.
+        assert!(!host_is_local(&head("Host: evil.example.com"), 9222));
+        assert!(!host_is_local(&head("Host: evil.example.com:9222"), 9222));
+        assert!(!host_is_local(&head("Host: 10.0.0.5:9222"), 9222));
+        assert!(!host_is_local(&head("Host: attacker.localhost.evil.com"), 9222));
+    }
+
+    #[test]
+    fn allows_absent_host() {
+        // Non-browser local clients may omit Host; browsers never do, so this is safe.
+        assert!(host_is_local("GET /devtools/browser HTTP/1.0\r\n\r\n", 9222));
+    }
 }

@@ -9,13 +9,13 @@ Usage:
 Add to .mcp.json or claude settings:
     "kloakt": {
         "command": "python3",
-        "args": ["/home/kultmember6banger/ai-stack/obscura/mcp_server.py"]
+        "args": ["/path/to/kloakt/mcp_server.py"]
     }
 """
 
 import json
 import sys
-from kloakt import extract, fetch, scrape
+from kloakt import extract, extract_fields, fetch, __version__
 
 
 TOOLS = [
@@ -70,6 +70,17 @@ TOOLS = [
                     "description": "Extra milliseconds to wait after load for async content (default: 0)",
                     "default": 0,
                 },
+                "schema": {
+                    "type": "object",
+                    "additionalProperties": {"type": "string"},
+                    "description": (
+                        "Optional. Extract structured fields instead of markdown. An object mapping "
+                        "field name -> CSS selector. Suffix a selector with [] to return all matches "
+                        "as a list, and with @attr to return an attribute instead of text. "
+                        'e.g. {"title":"h1","prices":".price[]","links":"a[]@href"}. '
+                        "When given, returns {url, data:{...}, elapsed_ms}."
+                    ),
+                },
             },
             "required": ["url"],
         },
@@ -123,7 +134,7 @@ def handle_request(request: dict) -> dict:
                 "capabilities": {"tools": {}},
                 "serverInfo": {
                     "name": "kloakt",
-                    "version": "0.1.0",
+                    "version": __version__,
                 },
             },
         }
@@ -144,23 +155,35 @@ def handle_request(request: dict) -> dict:
 
         try:
             if tool_name == "kloakt_extract":
-                page = extract(
-                    url=args["url"],
-                    format=args.get("format", "markdown"),
-                    main_only=args.get("main_only", True),
-                    stealth=args.get("stealth", False),
-                    wait_until=args.get("wait_until", "load"),
-                    selector=args.get("selector"),
-                    max_chars=args.get("max_chars", 0),
-                    delay=args.get("delay", 0),
-                )
-                content = json.dumps({
-                    "url": page.url,
-                    "title": page.title,
-                    "content": page.content,
-                    "meta": page.meta,
-                    "elapsed_ms": page.elapsed_ms,
-                }, indent=2)
+                schema = args.get("schema")
+                if schema:
+                    # Structured field extraction.
+                    result = extract_fields(
+                        url=args["url"],
+                        schema=schema,
+                        stealth=args.get("stealth", False),
+                        wait_until=args.get("wait_until", "load"),
+                        delay=args.get("delay", 0),
+                    )
+                    content = json.dumps(result, indent=2)
+                else:
+                    page = extract(
+                        url=args["url"],
+                        format=args.get("format", "markdown"),
+                        main_only=args.get("main_only", True),
+                        stealth=args.get("stealth", False),
+                        wait_until=args.get("wait_until", "load"),
+                        selector=args.get("selector"),
+                        max_chars=args.get("max_chars", 0),
+                        delay=args.get("delay", 0),
+                    )
+                    content = json.dumps({
+                        "url": page.url,
+                        "title": page.title,
+                        "content": page.content,
+                        "meta": page.meta,
+                        "elapsed_ms": page.elapsed_ms,
+                    }, indent=2)
                 return {
                     "jsonrpc": "2.0",
                     "id": req_id,

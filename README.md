@@ -103,7 +103,7 @@ Works on static HTML, server-rendered pages, and pure client-side SPAs (React, V
 ## Python API
 
 ```python
-from kloakt import extract, fetch, scrape
+from kloakt import extract, extract_fields, fetch, scrape
 
 # Extract clean markdown
 page = extract("https://example.com")
@@ -114,6 +114,14 @@ page = extract("https://example.com", max_chars=3000)
 
 # Wait for SPA content
 page = extract("https://example.com", delay=2000)
+
+# Structured field extraction via CSS selectors
+data = extract_fields("https://news.ycombinator.com", {
+    "title": "title",
+    "stories": ".titleline > a[]",   # [] => list of all matches
+    "links": ".titleline > a[]@href" # @href => an attribute
+})
+print(data["data"]["stories"])
 
 # Raw fetch
 html = fetch("https://example.com", dump="html")
@@ -144,11 +152,15 @@ Exposes `kloakt_extract` and `kloakt_fetch` as native tools.
 
 ### Puppeteer
 
+The CDP server embeds a per-session token in the WebSocket path (like Chrome). Connect via
+`browserURL` so the client discovers the token from `/json/version` automatically — don't
+hardcode the `ws://.../devtools/browser` path.
+
 ```javascript
 import puppeteer from 'puppeteer-core';
 
 const browser = await puppeteer.connect({
-  browserWSEndpoint: 'ws://127.0.0.1:9222/devtools/browser',
+  browserURL: 'http://127.0.0.1:9222', // discovers the tokenized ws endpoint
 });
 
 const page = await browser.newPage();
@@ -166,7 +178,7 @@ await browser.disconnect();
 import { chromium } from 'playwright-core';
 
 const browser = await chromium.connectOverCDP({
-  endpointURL: 'ws://127.0.0.1:9222',
+  endpointURL: 'http://127.0.0.1:9222', // discovers the tokenized ws endpoint
 });
 
 const page = await browser.newContext().then(ctx => ctx.newPage());
@@ -199,7 +211,23 @@ Enable with `--features stealth`.
 | `--delay` | `0` | Extra ms to wait after load |
 | `--stealth` | off | Anti-detection mode |
 | `--selector` | — | Wait for CSS selector |
-| `--wait-until` | `load` | `load`, `domcontentloaded`, `networkidle0` |
+| `--wait-until` | `load` | `load`, `domcontentloaded`, `networkidle0` (bounded by `--wait`) |
+| `--schema` | — | Extract structured fields as JSON (see below) |
+| `--har` | — | Write captured network activity to a HAR file |
+| `--cache-ttl` | `0` | Cache the result on disk and reuse it for N seconds |
+
+#### Structured extraction with `--schema`
+
+Pass a JSON object mapping field names to CSS selectors. Suffix a selector with `[]` to
+return **all** matches as a list, and with `@attr` to return an **attribute** instead of text:
+
+```bash
+kloakt extract https://news.ycombinator.com \
+  --schema '{"title":"title","stories":".titleline > a[]","first_link":".titleline > a@href"}'
+# => { "url": ..., "data": { "title": "...", "stories": [...], "first_link": "..." }, "elapsed_ms": ... }
+```
+
+This is also exposed through the MCP `kloakt_extract` tool via an optional `schema` argument.
 
 ### `kloakt fetch <URL>`
 
@@ -228,6 +256,18 @@ Enable with `--features stealth`.
 | `--concurrency` | `10` | Parallel workers |
 | `--eval` | — | JS expression per page |
 | `--format` | `json` | Output: `json` or `text` |
+
+### Global flags
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--obey-robots` | off | Respect `robots.txt` — refuse to fetch disallowed paths |
+| `--allow-private` | off | Allow private/internal/loopback hosts (disables the SSRF guard) |
+
+> **Security note:** by default kloakt refuses to fetch private, loopback, link-local, and
+> cloud-metadata addresses (SSRF protection), and rejects `file://` URLs. Use `--allow-private`
+> only when you intentionally need to reach internal services. The CDP server binds to
+> `127.0.0.1` and validates the `Host` header to block DNS-rebinding.
 
 ## CDP API
 

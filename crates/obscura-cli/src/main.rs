@@ -22,8 +22,11 @@ struct Args {
     #[arg(long)]
     proxy: Option<String>,
 
-    #[arg(long)]
+    #[arg(long, global = true, help = "Respect robots.txt — refuse to fetch disallowed paths")]
     obey_robots: bool,
+
+    #[arg(long, global = true, help = "Allow fetching private/internal/loopback hosts (disables SSRF guard; off by default)")]
+    allow_private: bool,
 
     #[arg(long)]
     user_agent: Option<String>,
@@ -121,6 +124,15 @@ enum Command {
 
         #[arg(long, default_value_t = 0, help = "Extra milliseconds to wait after page load for async content")]
         delay: u64,
+
+        #[arg(long, help = r#"Extract structured fields as JSON. A JSON object mapping field -> CSS selector. Suffix a selector with [] for all matches, and with @attr for an attribute. e.g. '{"title":"h1","price":".price","links":"a[]@href"}'"#)]
+        schema: Option<String>,
+
+        #[arg(long, value_name = "FILE", help = "Write captured network activity to a HAR file")]
+        har: Option<String>,
+
+        #[arg(long, default_value_t = 0, value_name = "SECS", help = "Cache the result on disk and reuse it for this many seconds (0 = no cache)")]
+        cache_ttl: u64,
     },
 
 }
@@ -150,14 +162,17 @@ fn print_banner(port: u16) {
  | . \| | (_) | (_| |   <| |_
  |_|\_\_|\___/ \__,_|_|\_\\__|
 
-  Cloaked Headless Browser v0.2.0
+  Cloaked Headless Browser v{}
   CDP server: ws://127.0.0.1:{}/devtools/browser
-"#, port);
+"#, env!("CARGO_PKG_VERSION"), port);
 }
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    // SSRF guard is on by default; --allow-private opts in to internal/loopback hosts.
+    obscura_net::client::set_allow_private(args.allow_private);
 
     let filter = if args.verbose { "debug" } else { "warn" };
     tracing_subscriber::fmt()
@@ -167,6 +182,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .with_writer(std::io::stderr)
         .init();
+
+    let obey_robots = args.obey_robots;
 
     match args.command {
         Some(Command::Serve { port, proxy, user_agent, stealth, workers }) => {
@@ -194,13 +211,13 @@ async fn main() -> anyhow::Result<()> {
             }
         }
         Some(Command::Fetch { url, dump, selector, wait, wait_until, user_agent, stealth, eval, quiet }) => {
-            run_fetch(&url, dump, selector, wait, &wait_until, user_agent, stealth, eval, quiet).await?;
+            run_fetch(&url, dump, selector, wait, &wait_until, user_agent, stealth, eval, quiet, obey_robots).await?;
         }
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency, &format, timeout).await?;
         }
-        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay }) => {
-            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay).await?;
+        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema, har, cache_ttl }) => {
+            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema, har, obey_robots, cache_ttl).await?;
         }
         None => {
             print_banner(args.port);
@@ -347,9 +364,14 @@ async fn run_fetch(
     stealth: bool,
     eval: Option<String>,
     quiet: bool,
+    obey_robots: bool,
 ) -> anyhow::Result<()> {
+    if obey_robots && !robots_allows(url_str, "kloakt").await {
+        anyhow::bail!("Blocked by robots.txt: {}", url_str);
+    }
     let context = Arc::new(BrowserContext::with_options("fetch".to_string(), None, stealth));
     let mut page = Page::new("fetch-page".to_string(), context);
+    page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
 
     if let Some(ref ua) = user_agent {
         page.http_client.set_user_agent(ua).await;
@@ -697,7 +719,8 @@ async fn run_parallel_scrape(
             "total_urls": total,
             "concurrency": concurrency,
             "total_time_ms": total_time.as_millis(),
-            "avg_time_ms": total_time.as_millis() as f64 / total as f64,
+            // Guard against division by zero (empty URL list) — NaN is not serializable as JSON.
+            "avg_time_ms": if total > 0 { total_time.as_millis() as f64 / total as f64 } else { 0.0 },
             "results": results,
         });
         println!("{}", serde_json::to_string_pretty(&output)?);
@@ -735,9 +758,33 @@ async fn run_extract(
     main_only: bool,
     max_chars: Option<usize>,
     delay_ms: u64,
+    schema: Option<String>,
+    har: Option<String>,
+    obey_robots: bool,
+    cache_ttl: u64,
 ) -> anyhow::Result<()> {
+    // Cache key covers everything that changes the output.
+    let cache_key = cache_key_for(&[
+        url_str,
+        &format!("{:?}", format),
+        &main_only.to_string(),
+        &max_chars.map(|n| n.to_string()).unwrap_or_default(),
+        schema.as_deref().unwrap_or(""),
+        wait_until,
+    ]);
+    if cache_ttl > 0 {
+        if let Some(cached) = cache_lookup(&cache_key, cache_ttl) {
+            print!("{}", cached);
+            return Ok(());
+        }
+    }
+
+    if obey_robots && !robots_allows(url_str, "kloakt").await {
+        anyhow::bail!("Blocked by robots.txt: {}", url_str);
+    }
     let context = Arc::new(BrowserContext::with_options("extract".to_string(), None, stealth));
     let mut page = Page::new("extract-page".to_string(), context);
+    page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
 
     let wait_condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     let start = Instant::now();
@@ -755,6 +802,39 @@ async fn run_extract(
 
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    if let Some(har_path) = har.as_deref() {
+        let har_json = build_har(&page);
+        std::fs::write(har_path, serde_json::to_string_pretty(&har_json)?)
+            .map_err(|e| anyhow::anyhow!("Failed to write HAR to {}: {}", har_path, e))?;
+        eprintln!("Wrote {} network entries to {}", page.network_events.len(), har_path);
+    }
+
+    // Structured field extraction (--schema): runs on the full DOM, before main_only strips it.
+    if let Some(schema_str) = schema.as_deref() {
+        let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(schema_str)
+            .map_err(|e| anyhow::anyhow!(
+                "Invalid --schema JSON (expected an object of field -> CSS selector): {}", e
+            ))?;
+        let js = build_schema_js(&parsed);
+        let data = match page.evaluate(&js) {
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+            }
+            other => other,
+        };
+        let out = serde_json::json!({
+            "url": page.url_string(),
+            "data": data,
+            "elapsed_ms": start.elapsed().as_millis(),
+        });
+        let output = format!("{}\n", serde_json::to_string_pretty(&out)?);
+        if cache_ttl > 0 {
+            cache_store(&cache_key, &output);
+        }
+        print!("{}", output);
+        return Ok(());
     }
 
     if main_only {
@@ -868,13 +948,21 @@ async fn run_extract(
 
     if let Some(cap) = max_chars {
         if cap > 0 && content.len() > cap {
-            let truncated = &content[..content.floor_char_boundary(cap)];
-            let last_break = truncated.rfind('\n').unwrap_or(cap);
-            content = format!("{}\n\n[...truncated at {} chars]", &content[..last_break], last_break);
+            // Find a safe UTF-8 boundary at or below `cap`. (str::floor_char_boundary
+            // is only stable on Rust 1.93+, so walk back manually for portability.)
+            let mut end = cap.min(content.len());
+            while end > 0 && !content.is_char_boundary(end) {
+                end -= 1;
+            }
+            let truncated = &content[..end];
+            // Prefer cutting at the last newline; otherwise use the safe boundary.
+            // Both are guaranteed char boundaries, so the final slice cannot panic.
+            let cut = truncated.rfind('\n').unwrap_or(end);
+            content = format!("{}\n\n[...truncated at {} bytes]", &content[..cut], cut);
         }
     }
 
-    if json_output {
+    let rendered = if json_output {
         let lang = match page.evaluate("document.documentElement.lang||''") {
             serde_json::Value::String(s) => s,
             _ => String::new(),
@@ -895,12 +983,189 @@ async fn run_extract(
             "meta": meta_obj,
             "elapsed_ms": elapsed_ms,
         });
-        println!("{}", serde_json::to_string_pretty(&output)?);
+        format!("{}\n", serde_json::to_string_pretty(&output)?)
     } else {
-        println!("{}", content);
+        format!("{}\n", content)
+    };
+
+    if cache_ttl > 0 {
+        cache_store(&cache_key, &rendered);
     }
+    print!("{}", rendered);
 
     Ok(())
+}
+
+/// Disk cache for rendered extract output, so an agent re-fetching the same URL within the
+/// TTL skips the whole browser run. Stored under <tmp>/kloakt-cache/<key>.cache as
+/// "<unix_ts>\n<output>". Best-effort: any IO error silently disables caching.
+fn cache_key_for(parts: &[&str]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for p in parts {
+        p.hash(&mut h);
+        0u8.hash(&mut h); // separator so ["a","b"] != ["ab"]
+    }
+    format!("{:016x}", h.finish())
+}
+
+fn cache_dir() -> std::path::PathBuf {
+    std::env::temp_dir().join("kloakt-cache")
+}
+
+fn cache_lookup(key: &str, ttl_secs: u64) -> Option<String> {
+    let path = cache_dir().join(format!("{}.cache", key));
+    let data = std::fs::read_to_string(&path).ok()?;
+    let (ts_line, body) = data.split_once('\n')?;
+    let ts: u64 = ts_line.trim().parse().ok()?;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    if now.saturating_sub(ts) <= ttl_secs {
+        Some(body.to_string())
+    } else {
+        None
+    }
+}
+
+fn cache_store(key: &str, output: &str) {
+    let dir = cache_dir();
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = std::fs::write(dir.join(format!("{}.cache", key)), format!("{}\n{}", now, output));
+}
+
+/// Fetch and consult the site's robots.txt for `url_str`. Returns true (allowed) on any
+/// fetch/parse error or missing file — fail-open, per robots convention.
+async fn robots_allows(url_str: &str, agent: &str) -> bool {
+    let url = match url::Url::parse(url_str) {
+        Ok(u) => u,
+        Err(_) => return true,
+    };
+    let host = match url.host_str() {
+        Some(h) => h.to_string(),
+        None => return true,
+    };
+    let robots_url = format!("{}://{}/robots.txt", url.scheme(), host);
+    let cache = obscura_net::robots::RobotsCache::new();
+    if let Ok(ru) = url::Url::parse(&robots_url) {
+        let client = obscura_net::client::ObscuraHttpClient::new();
+        if let Ok(resp) = client.fetch(&ru).await {
+            if resp.status == 200 {
+                if let Ok(body) = resp.text() {
+                    cache.parse_and_store(&host, &body, agent);
+                }
+            }
+        }
+    }
+    cache.is_allowed(&host, url.path())
+}
+
+/// Build a HAR 1.2 log from the page's captured network events.
+fn build_har(page: &Page) -> serde_json::Value {
+    fn headers_array(h: &std::collections::HashMap<String, String>) -> Vec<serde_json::Value> {
+        h.iter()
+            .map(|(k, v)| serde_json::json!({"name": k, "value": v}))
+            .collect()
+    }
+    let entries: Vec<serde_json::Value> = page
+        .network_events
+        .iter()
+        .map(|e| {
+            let mime = e
+                .response_headers
+                .get("content-type")
+                .cloned()
+                .unwrap_or_default();
+            serde_json::json!({
+                "startedDateTime": "1970-01-01T00:00:00.000Z",
+                "time": e.timestamp,
+                "request": {
+                    "method": e.method,
+                    "url": e.url,
+                    "httpVersion": "HTTP/1.1",
+                    "headers": headers_array(&e.headers),
+                    "queryString": [],
+                    "cookies": [],
+                    "headersSize": -1,
+                    "bodySize": -1,
+                },
+                "response": {
+                    "status": e.status,
+                    "statusText": "",
+                    "httpVersion": "HTTP/1.1",
+                    "headers": headers_array(&e.response_headers),
+                    "cookies": [],
+                    "content": { "size": e.body_size, "mimeType": mime },
+                    "redirectURL": "",
+                    "headersSize": -1,
+                    "bodySize": e.body_size,
+                },
+                "cache": {},
+                "timings": { "send": 0, "wait": 0, "receive": 0 },
+            })
+        })
+        .collect();
+
+    serde_json::json!({
+        "log": {
+            "version": "1.2",
+            "creator": { "name": "kloakt", "version": env!("CARGO_PKG_VERSION") },
+            "pages": [{
+                "startedDateTime": "1970-01-01T00:00:00.000Z",
+                "id": "page_1",
+                "title": page.url_string(),
+                "pageTimings": {},
+            }],
+            "entries": entries,
+        }
+    })
+}
+
+/// Build a JS snippet that extracts a schema (field -> selector spec) into a JSON string.
+/// Spec grammar: `selector` (text of first match), `selector@attr` (an attribute),
+/// `selector[]` (array over all matches), `selector[]@attr` (array of an attribute).
+/// Selectors/attrs/field names are emitted as JSON-escaped JS string literals (no injection).
+fn build_schema_js(schema: &serde_json::Map<String, serde_json::Value>) -> String {
+    fn js_str(s: &str) -> String {
+        serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    }
+    let mut fields = Vec::new();
+    for (field, spec_val) in schema {
+        let spec = spec_val.as_str().unwrap_or("").trim();
+        let (spec, all) = match spec.strip_suffix("[]") {
+            Some(s) => (s.trim(), true),
+            None => (spec, false),
+        };
+        let (selector, attr) = match spec.split_once('@') {
+            Some((s, a)) => (s.trim(), Some(a.trim())),
+            None => (spec, None),
+        };
+        let getter = match attr {
+            Some(a) => format!("el.getAttribute({})", js_str(a)),
+            None => "el.textContent".to_string(),
+        };
+        let sel = js_str(selector);
+        let expr = if all {
+            format!(
+                "Array.from(document.querySelectorAll({sel})).map(function(el){{var v={get};return v==null?null:String(v).trim();}})",
+                sel = sel, get = getter
+            )
+        } else {
+            format!(
+                "(function(){{var el=document.querySelector({sel});if(!el)return null;var v={get};return v==null?null:String(v).trim();}})()",
+                sel = sel, get = getter
+            )
+        };
+        fields.push(format!("{}:{}", js_str(field), expr));
+    }
+    format!("JSON.stringify({{{}}})", fields.join(","))
 }
 
 fn get_markdown(page: &mut Page) -> String {

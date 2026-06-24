@@ -299,7 +299,13 @@ async fn op_fetch_url(
     tracing::debug!("op_fetch_url called: {} {} (intercept check pending)", method, url);
 
     if let Ok(parsed_url) = url::Url::parse(&url) {
-        if let Err(e) = validate_fetch_url(&parsed_url) {
+        // Block bad scheme / literal internal IPs, then verify the host's resolved IPs
+        // aren't internal (SSRF guard against domain -> 169.254.169.254 / 10.x).
+        let validation = match validate_fetch_url(&parsed_url) {
+            Ok(()) => validate_fetch_url_resolved(&parsed_url).await,
+            Err(e) => Err(e),
+        };
+        if let Err(e) = validation {
             return Ok(serde_json::json!({
                 "status": 0,
                 "body": "",
@@ -338,6 +344,12 @@ async fn op_fetch_url(
         (jar, in_flight, itx)
     };
 
+    // These may be overridden by a CDP Fetch.continueRequest resolution below.
+    let mut url = url;
+    let mut method = method;
+    let mut body = body;
+    let mut headers_json = headers_json;
+
     if let Some((tx, request_id)) = intercept_tx {
         let custom_headers: HashMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
@@ -371,7 +383,14 @@ async fn op_fetch_url(
                     }).to_string());
                 }
                 Ok(InterceptResolution::Continue { url: new_url, method: new_method, headers: new_headers, body: new_body }) => {
-                    tracing::debug!("Interception: continue request {}", url);
+                    // Apply any Fetch.continueRequest overrides to the request we actually send.
+                    if let Some(u) = new_url { url = u; }
+                    if let Some(m) = new_method { method = m; }
+                    if let Some(b) = new_body { body = b; }
+                    if let Some(h) = new_headers {
+                        if let Ok(j) = serde_json::to_string(&h) { headers_json = j; }
+                    }
+                    tracing::debug!("Interception: continue request {} {}", method, url);
                 }
                 Err(_) => {
                 }
@@ -549,59 +568,17 @@ fn glob_match(pattern: &str, url: &str) -> bool {
     url == pattern
 }
 
+// SSRF validation is shared with obscura-net (single source of truth) so the page-JS
+// `fetch` surface gets the same scheme allow-list and comprehensive internal-IP blocking
+// as the main HTTP client. `file://` is rejected; literal internal IPs are blocked here,
+// and domain hosts are additionally checked against their resolved IPs in
+// `validate_fetch_url_resolved` before the request goes out.
 fn validate_fetch_url(url: &url::Url) -> Result<(), String> {
-    let scheme = url.scheme();
-    if scheme != "http" && scheme != "https" && scheme != "file" {
-        return Err(format!(
-            "Forbidden URL scheme '{}' - only http, https, and file are allowed",
-            scheme
-        ));
-    }
+    obscura_net::client::validate_url(url).map_err(|e| e.to_string())
+}
 
-    if scheme == "file" {
-        return Ok(());
-    }
-
-    if let Some(host) = url.host() {
-        match host {
-            url::Host::Ipv4(ip) => {
-                if ip.is_loopback()
-                    || ip.is_private()
-                    || ip.is_link_local()
-                    || ip.is_broadcast()
-                    || ip.is_documentation()
-                {
-                    return Err(format!(
-                        "Access to private/internal IP address {} is not allowed",
-                        ip
-                    ));
-                }
-            }
-            url::Host::Ipv6(ip) => {
-                if ip.is_loopback() || ip.is_unicast_link_local() {
-                    return Err(format!(
-                        "Access to private/internal IPv6 address {} is not allowed",
-                        ip
-                    ));
-                }
-            }
-            url::Host::Domain(domain) => {
-                let lower_domain = domain.to_lowercase();
-                if lower_domain == "localhost"
-                    || lower_domain.ends_with(".localhost")
-                    || lower_domain == "127.0.0.1"
-                    || lower_domain == "::1"
-                {
-                    return Err(format!(
-                        "Access to localhost domain '{}' is not allowed",
-                        domain
-                    ));
-                }
-            }
-        }
-    }
-
-    Ok(())
+async fn validate_fetch_url_resolved(url: &url::Url) -> Result<(), String> {
+    obscura_net::client::validate_resolved_host(url).await.map_err(|e| e.to_string())
 }
 
 #[op2]

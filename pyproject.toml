@@ -7,7 +7,7 @@ name = "kloakt"
 version = "0.1.2"
 description = "Cloaked headless browser for AI agents — stealth TLS, smart extraction, SPA fallback"
 readme = "README.md"
-license = {text = "MIT"}
+license = "Apache-2.0"
 requires-python = ">=3.10"
 authors = [{name = "KultMember6Banger"}]
 keywords = ["mcp", "headless-browser", "web-scraping", "ai-agent", "stealth"]
@@ -27,7 +27,7 @@ Repository = "https://github.com/KultMember6Banger/kloakt"
 kloakt-mcp = "mcp_server:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["kloakt.py", "mcp_server.py"]
+only-include = ["kloakt.py", "mcp_server.py"]
 
 [tool.hatch.build.targets.sdist]
 include = ["kloakt.py", "mcp_server.py", "pyproject.toml", "README.md", "server.json", "AGENTS.md"]
