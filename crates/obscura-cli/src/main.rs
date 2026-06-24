@@ -821,6 +821,12 @@ async fn run_extract(
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
     }
 
+    // Detect (not solve) captcha / bot-wall challenges so callers know the page is gated.
+    let challenge = detect_challenge(&mut page);
+    if let Some(ref c) = challenge {
+        eprintln!("Warning: page appears gated by a '{}' challenge — extracted content may be a block page, not the real content", c);
+    }
+
     if let Some(har_path) = har.as_deref() {
         let har_json = build_har(&page);
         std::fs::write(har_path, serde_json::to_string_pretty(&har_json)?)
@@ -844,6 +850,7 @@ async fn run_extract(
         let out = serde_json::json!({
             "url": page.url_string(),
             "data": data,
+            "challenge": challenge,
             "elapsed_ms": start.elapsed().as_millis(),
         });
         let output = format!("{}\n", serde_json::to_string_pretty(&out)?);
@@ -998,6 +1005,7 @@ async fn run_extract(
             "title": title,
             "content": content,
             "meta": meta_obj,
+            "challenge": challenge,
             "elapsed_ms": elapsed_ms,
         });
         format!("{}\n", serde_json::to_string_pretty(&output)?)
@@ -1275,6 +1283,31 @@ fn build_schema_js(schema: &serde_json::Map<String, serde_json::Value>) -> Strin
         fields.push(format!("{}:{}", js_str(field), expr));
     }
     format!("JSON.stringify({{{}}})", fields.join(","))
+}
+
+/// JS that detects common captcha / bot-wall challenges on the loaded page. Returns the
+/// challenge type as a string, or "" if none. This is *detection only* — kloakt reports that
+/// a page is gated so an agent can stop and back off; it does not attempt to solve or evade.
+const CHALLENGE_JS: &str = r#"
+(function(){
+    var has = function(sel){ try { return !!document.querySelector(sel); } catch(e){ return false; } };
+    var title = (document.title||'').toLowerCase();
+    if (typeof window.grecaptcha !== 'undefined' || has('.g-recaptcha') || has('iframe[src*="recaptcha"]')) return 'recaptcha';
+    if (typeof window.hcaptcha !== 'undefined' || has('.h-captcha') || has('iframe[src*="hcaptcha"]')) return 'hcaptcha';
+    if (has('.cf-turnstile') || has('iframe[src*="challenges.cloudflare.com"]') || typeof window.turnstile !== 'undefined') return 'turnstile';
+    if (has('#cf-challenge-running') || has('#challenge-form') || typeof window._cf_chl_opt !== 'undefined' || title.indexOf('just a moment') >= 0) return 'cloudflare';
+    if (has('iframe[src*="datadome"]') || has('script[src*="datadome"]')) return 'datadome';
+    if (typeof window._px !== 'undefined' || has('script[src*="perimeterx"]') || has('script[src*="px-cdn"]')) return 'perimeterx';
+    return '';
+})()
+"#;
+
+/// Returns Some(challenge_type) if the page appears gated by a captcha / bot wall.
+fn detect_challenge(page: &mut Page) -> Option<String> {
+    match page.evaluate(CHALLENGE_JS) {
+        serde_json::Value::String(s) if !s.trim().is_empty() => Some(s),
+        _ => None,
+    }
 }
 
 fn get_markdown(page: &mut Page) -> String {
