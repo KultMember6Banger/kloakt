@@ -177,9 +177,23 @@ fn handle_fetch_resolution(
         if let Some(resolver) = intercepted_paused.remove(request_id) {
             tracing::info!("INTERCEPTION resolved: {}", request_id);
             let resolution = match method {
-                "Fetch.continueRequest" => obscura_js::ops::InterceptResolution::Continue {
-                    url: None, method: None, headers: None, body: None,
-                },
+                "Fetch.continueRequest" => {
+                    // Apply any overrides the client supplied (CDP Fetch.continueRequest).
+                    let url = req.params.get("url").and_then(|v| v.as_str()).map(String::from);
+                    let new_method = req.params.get("method").and_then(|v| v.as_str()).map(String::from);
+                    let headers = req.params.get("headers").and_then(|v| v.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|h| Some((
+                                h.get("name")?.as_str()?.to_string(),
+                                h.get("value")?.as_str()?.to_string(),
+                            )))
+                            .collect::<std::collections::HashMap<String, String>>()
+                    });
+                    // postData is base64-encoded per CDP; decode best-effort to a string body.
+                    let body = req.params.get("postData").and_then(|v| v.as_str())
+                        .map(decode_base64);
+                    obscura_js::ops::InterceptResolution::Continue { url, method: new_method, headers, body }
+                }
                 "Fetch.fulfillRequest" => {
                     let status = req.params.get("responseCode").and_then(|v| v.as_u64()).unwrap_or(200) as u16;
                     let raw_body = req.params.get("body").and_then(|v| v.as_str()).unwrap_or("");

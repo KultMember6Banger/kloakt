@@ -344,6 +344,12 @@ async fn op_fetch_url(
         (jar, in_flight, itx)
     };
 
+    // These may be overridden by a CDP Fetch.continueRequest resolution below.
+    let mut url = url;
+    let mut method = method;
+    let mut body = body;
+    let mut headers_json = headers_json;
+
     if let Some((tx, request_id)) = intercept_tx {
         let custom_headers: HashMap<String, String> = serde_json::from_str(&headers_json).unwrap_or_default();
         let (resolve_tx, resolve_rx) = tokio::sync::oneshot::channel();
@@ -377,7 +383,14 @@ async fn op_fetch_url(
                     }).to_string());
                 }
                 Ok(InterceptResolution::Continue { url: new_url, method: new_method, headers: new_headers, body: new_body }) => {
-                    tracing::debug!("Interception: continue request {}", url);
+                    // Apply any Fetch.continueRequest overrides to the request we actually send.
+                    if let Some(u) = new_url { url = u; }
+                    if let Some(m) = new_method { method = m; }
+                    if let Some(b) = new_body { body = b; }
+                    if let Some(h) = new_headers {
+                        if let Ok(j) = serde_json::to_string(&h) { headers_json = j; }
+                    }
+                    tracing::debug!("Interception: continue request {} {}", method, url);
                 }
                 Err(_) => {
                 }
