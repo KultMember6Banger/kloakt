@@ -195,6 +195,9 @@ pub struct ObscuraHttpClient {
     pub on_response: RwLock<Vec<ResponseCallback>>,
     pub timeout: Duration,
     pub in_flight: Arc<std::sync::atomic::AtomicU32>,
+    /// Monotonic count of requests ever started. Used by networkidle to detect a new request
+    /// firing during the quiet window (so the idle timer resets instead of resolving early).
+    pub requests_started: Arc<std::sync::atomic::AtomicU64>,
     pub block_trackers: bool,
 }
 
@@ -220,6 +223,7 @@ impl ObscuraHttpClient {
             on_request: RwLock::new(Vec::new()),
             on_response: RwLock::new(Vec::new()),
             in_flight: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            requests_started: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             timeout: Duration::from_secs(30),
             block_trackers: false,
         }
@@ -395,6 +399,7 @@ impl ObscuraHttpClient {
             }
 
             self.in_flight.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.requests_started.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let mut resp = req_builder.send().await.map_err(|e| {
                 self.in_flight.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
                 ObscuraNetError::Network(format!("{}: {}", current_url, e))
@@ -491,6 +496,10 @@ impl ObscuraHttpClient {
 
     pub async fn set_extra_headers(&self, headers: HashMap<String, String>) {
         *self.extra_headers.write().await = headers;
+    }
+
+    pub fn total_requests_started(&self) -> u64 {
+        self.requests_started.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn active_requests(&self) -> u32 {

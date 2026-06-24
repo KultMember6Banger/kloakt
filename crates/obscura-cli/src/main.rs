@@ -350,6 +350,7 @@ async fn run_fetch(
 ) -> anyhow::Result<()> {
     let context = Arc::new(BrowserContext::with_options("fetch".to_string(), None, stealth));
     let mut page = Page::new("fetch-page".to_string(), context);
+    page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
 
     if let Some(ref ua) = user_agent {
         page.http_client.set_user_agent(ua).await;
@@ -739,6 +740,7 @@ async fn run_extract(
 ) -> anyhow::Result<()> {
     let context = Arc::new(BrowserContext::with_options("extract".to_string(), None, stealth));
     let mut page = Page::new("extract-page".to_string(), context);
+    page.set_wait_timeout_secs(wait_secs); // --wait also bounds the networkidle wait
 
     let wait_condition = obscura_browser::lifecycle::WaitUntil::from_str(wait_until);
     let start = Instant::now();
