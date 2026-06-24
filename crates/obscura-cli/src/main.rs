@@ -25,6 +25,9 @@ struct Args {
     #[arg(long)]
     obey_robots: bool,
 
+    #[arg(long, global = true, help = "Allow fetching private/internal/loopback hosts (disables SSRF guard; off by default)")]
+    allow_private: bool,
+
     #[arg(long)]
     user_agent: Option<String>,
 }
@@ -161,6 +164,9 @@ fn print_banner(port: u16) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> anyhow::Result<()> {
     let args = Args::parse();
+
+    // SSRF guard is on by default; --allow-private opts in to internal/loopback hosts.
+    obscura_net::client::set_allow_private(args.allow_private);
 
     let filter = if args.verbose { "debug" } else { "warn" };
     tracing_subscriber::fmt()

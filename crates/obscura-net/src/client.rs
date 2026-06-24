@@ -68,6 +68,18 @@ pub type ResponseCallback = Arc<dyn Fn(&RequestInfo, &Response) + Send + Sync>;
 /// unbounded downloads and gzip/brotli decompression bombs.
 pub(crate) const MAX_BODY_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
 
+/// When true, the SSRF guards allow private/internal/loopback hosts. Off by default; the
+/// operator opts in explicitly (CLI `--allow-private`) for scraping internal services.
+static ALLOW_PRIVATE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn set_allow_private(allow: bool) {
+    ALLOW_PRIVATE.store(allow, std::sync::atomic::Ordering::Relaxed);
+}
+
+fn allow_private() -> bool {
+    ALLOW_PRIVATE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
     let scheme = url.scheme();
     // Only http/https. `file://` is intentionally NOT allowed: this client serves URLs
@@ -78,6 +90,11 @@ pub fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
             "Forbidden URL scheme '{}' - only http and https are allowed",
             scheme
         )));
+    }
+
+    // Operator opt-in: allow private/internal/loopback hosts (file:// stays blocked).
+    if allow_private() {
+        return Ok(());
     }
 
     // Reject literal internal/reserved IP addresses up front. Domain hosts are additionally
@@ -155,6 +172,9 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
 /// resolution at connect time (TOCTOU). Fully closing that requires a custom connection-time
 /// resolver/connector; this check covers the common, non-adversarial-DNS case.
 pub async fn validate_resolved_host(url: &Url) -> Result<(), ObscuraNetError> {
+    if allow_private() {
+        return Ok(());
+    }
     if let Some(url::Host::Domain(host)) = url.host() {
         let host_owned = host.to_string();
         let port = url.port_or_known_default().unwrap_or(443);
