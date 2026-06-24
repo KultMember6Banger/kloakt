@@ -68,7 +68,7 @@ pub type ResponseCallback = Arc<dyn Fn(&RequestInfo, &Response) + Send + Sync>;
 /// unbounded downloads and gzip/brotli decompression bombs.
 pub(crate) const MAX_BODY_BYTES: usize = 50 * 1024 * 1024; // 50 MiB
 
-pub(crate) fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
+pub fn validate_url(url: &Url) -> Result<(), ObscuraNetError> {
     let scheme = url.scheme();
     // Only http/https. `file://` is intentionally NOT allowed: this client serves URLs
     // that may originate from untrusted pages/agents, and `file://` would be arbitrary
@@ -154,7 +154,7 @@ fn is_forbidden_ipv6(ip: Ipv6Addr) -> bool {
 /// NOTE: a determined attacker can still DNS-rebind between this check and reqwest's own
 /// resolution at connect time (TOCTOU). Fully closing that requires a custom connection-time
 /// resolver/connector; this check covers the common, non-adversarial-DNS case.
-pub(crate) async fn validate_resolved_host(url: &Url) -> Result<(), ObscuraNetError> {
+pub async fn validate_resolved_host(url: &Url) -> Result<(), ObscuraNetError> {
     if let Some(url::Host::Domain(host)) = url.host() {
         let host_owned = host.to_string();
         let port = url.port_or_known_default().unwrap_or(443);

@@ -11,6 +11,20 @@ use tracing::{error, info, warn};
 use crate::dispatch::{self, CdpContext};
 use crate::types::CdpRequest;
 
+/// Truncate a string to at most `max` bytes for logging, never splitting a multi-byte
+/// UTF-8 character. Plain `&s[..max]` panics on a non-char-boundary, which is reachable
+/// from untrusted network input on the error path.
+fn truncate_for_log(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
 struct CdpMessage {
     text: String,
     reply_tx: mpsc::UnboundedSender<String>,
@@ -301,7 +315,7 @@ async fn process_with_interception(
                     "sessionId": session_for_events,
                 });
                 let event_str = event_json.to_string();
-                tracing::info!("INTERCEPTION event JSON: {}", &event_str[..event_str.len().min(300)]);
+                tracing::info!("INTERCEPTION event JSON: {}", truncate_for_log(&event_str, 300));
                 let _ = reply_tx.send(event_str);
                 intercepted_paused.insert(intercepted.request_id.clone(), intercepted.resolver);
                 tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
@@ -396,7 +410,7 @@ async fn process_cdp_message(
     let req: CdpRequest = match serde_json::from_str(text) {
         Ok(r) => r,
         Err(e) => {
-            warn!("Invalid CDP: {}: {}", e, &text[..text.len().min(200)]);
+            warn!("Invalid CDP: {}: {}", e, truncate_for_log(text, 200));
             return;
         }
     };
@@ -543,7 +557,7 @@ async fn handle_connection(
         reply_tx: reply_tx.clone(),
     });
     if let Some(init_msg) = reply_rx.recv().await {
-        tracing::debug!("Connection init: {}", &init_msg[..init_msg.len().min(100)]);
+        tracing::debug!("Connection init: {}", truncate_for_log(&init_msg, 100));
     }
 
     let send_task = tokio::task::spawn_local(async move {

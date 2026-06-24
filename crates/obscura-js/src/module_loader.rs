@@ -52,8 +52,18 @@ impl ModuleLoader for ObscuraModuleLoader {
         _requested_module_type: RequestedModuleType,
     ) -> ModuleLoadResponse {
         let url = module_specifier.to_string();
+        let specifier_url = module_specifier.clone();
 
         ModuleLoadResponse::Async(Pin::from(Box::new(async move {
+            // Apply the same SSRF guards as page-JS fetch: a dynamic import() of
+            // file://, http://169.254.169.254/, or a domain resolving internally must be
+            // refused. (Previously module loads bypassed all validation.)
+            obscura_net::client::validate_url(&specifier_url)
+                .map_err(|e| io_err(format!("Refusing to load module {}: {}", url, e)))?;
+            obscura_net::client::validate_resolved_host(&specifier_url)
+                .await
+                .map_err(|e| io_err(format!("Refusing to load module {}: {}", url, e)))?;
+
             let client = reqwest::Client::builder()
                 .build()
                 .map_err(|e| io_err(format!("HTTP client error: {}", e)))?;
