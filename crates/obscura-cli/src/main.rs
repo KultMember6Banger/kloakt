@@ -121,6 +121,9 @@ enum Command {
 
         #[arg(long, default_value_t = 0, help = "Extra milliseconds to wait after page load for async content")]
         delay: u64,
+
+        #[arg(long, help = r#"Extract structured fields as JSON. A JSON object mapping field -> CSS selector. Suffix a selector with [] for all matches, and with @attr for an attribute. e.g. '{"title":"h1","price":".price","links":"a[]@href"}'"#)]
+        schema: Option<String>,
     },
 
 }
@@ -199,8 +202,8 @@ async fn main() -> anyhow::Result<()> {
         Some(Command::Scrape { urls, eval, concurrency, format, timeout }) => {
             run_parallel_scrape(urls, eval, concurrency, &format, timeout).await?;
         }
-        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay }) => {
-            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay).await?;
+        Some(Command::Extract { url, format, selector, wait, wait_until, stealth, json, main, max_chars, delay, schema }) => {
+            run_extract(&url, format, selector, wait, &wait_until, stealth, json, main, max_chars, delay, schema).await?;
         }
         None => {
             print_banner(args.port);
@@ -737,6 +740,7 @@ async fn run_extract(
     main_only: bool,
     max_chars: Option<usize>,
     delay_ms: u64,
+    schema: Option<String>,
 ) -> anyhow::Result<()> {
     let context = Arc::new(BrowserContext::with_options("extract".to_string(), None, stealth));
     let mut page = Page::new("extract-page".to_string(), context);
@@ -758,6 +762,28 @@ async fn run_extract(
 
     if delay_ms > 0 {
         tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+    }
+
+    // Structured field extraction (--schema): runs on the full DOM, before main_only strips it.
+    if let Some(schema_str) = schema.as_deref() {
+        let parsed: serde_json::Map<String, serde_json::Value> = serde_json::from_str(schema_str)
+            .map_err(|e| anyhow::anyhow!(
+                "Invalid --schema JSON (expected an object of field -> CSS selector): {}", e
+            ))?;
+        let js = build_schema_js(&parsed);
+        let data = match page.evaluate(&js) {
+            serde_json::Value::String(s) => {
+                serde_json::from_str::<serde_json::Value>(&s).unwrap_or(serde_json::Value::Null)
+            }
+            other => other,
+        };
+        let out = serde_json::json!({
+            "url": page.url_string(),
+            "data": data,
+            "elapsed_ms": start.elapsed().as_millis(),
+        });
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
     }
 
     if main_only {
@@ -912,6 +938,46 @@ async fn run_extract(
     }
 
     Ok(())
+}
+
+/// Build a JS snippet that extracts a schema (field -> selector spec) into a JSON string.
+/// Spec grammar: `selector` (text of first match), `selector@attr` (an attribute),
+/// `selector[]` (array over all matches), `selector[]@attr` (array of an attribute).
+/// Selectors/attrs/field names are emitted as JSON-escaped JS string literals (no injection).
+fn build_schema_js(schema: &serde_json::Map<String, serde_json::Value>) -> String {
+    fn js_str(s: &str) -> String {
+        serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+    }
+    let mut fields = Vec::new();
+    for (field, spec_val) in schema {
+        let spec = spec_val.as_str().unwrap_or("").trim();
+        let (spec, all) = match spec.strip_suffix("[]") {
+            Some(s) => (s.trim(), true),
+            None => (spec, false),
+        };
+        let (selector, attr) = match spec.split_once('@') {
+            Some((s, a)) => (s.trim(), Some(a.trim())),
+            None => (spec, None),
+        };
+        let getter = match attr {
+            Some(a) => format!("el.getAttribute({})", js_str(a)),
+            None => "el.textContent".to_string(),
+        };
+        let sel = js_str(selector);
+        let expr = if all {
+            format!(
+                "Array.from(document.querySelectorAll({sel})).map(function(el){{var v={get};return v==null?null:String(v).trim();}})",
+                sel = sel, get = getter
+            )
+        } else {
+            format!(
+                "(function(){{var el=document.querySelector({sel});if(!el)return null;var v={get};return v==null?null:String(v).trim();}})()",
+                sel = sel, get = getter
+            )
+        };
+        fields.push(format!("{}:{}", js_str(field), expr));
+    }
+    format!("JSON.stringify({{{}}})", fields.join(","))
 }
 
 fn get_markdown(page: &mut Page) -> String {
