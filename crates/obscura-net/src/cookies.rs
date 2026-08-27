@@ -435,6 +435,40 @@ mod tests {
     }
 
     #[test]
+    fn test_samesite_is_parsed_but_not_enforced() {
+        // KNOWN GAP, pinned deliberately so the test above cannot be mistaken for coverage of it.
+        //
+        // `same_site` is parsed from Set-Cookie and stored on every CookieEntry, and then never
+        // read again — the compiler says so: `field `same_site` is never read`. Neither
+        // get_cookie_header nor get_js_visible_cookies consults it, so a SameSite=Strict cookie is
+        // attached to a cross-site request that a real browser would withhold. For a browser whose
+        // whole purpose is to be indistinguishable from a real one, behaving differently from
+        // Chrome IS the detection signal.
+        //
+        // It is left unenforced rather than half-enforced on purpose. Enforcement needs the
+        // request INITIATOR, which get_cookie_header does not receive, and a same-site comparison
+        // needs the registrable domain — which needs a public suffix list, or `a.co.uk` and
+        // `b.co.uk` compare as same-site and the check is worse than none. Doing it wrong here
+        // would silently drop cookies on legitimate requests.
+        //
+        // When it is implemented, this test should fail and be replaced.
+        let jar = CookieJar::new();
+        let origin = Url::parse("https://example.com/").unwrap();
+        jar.set_cookie("strict=val; SameSite=Strict", &origin);
+        jar.set_cookie("lax=val; SameSite=Lax", &origin);
+        jar.set_cookie("none_=val; SameSite=None; Secure", &origin);
+
+        // All three come back regardless of SameSite, because it is never consulted.
+        let header = jar.get_cookie_header(&origin);
+        assert!(header.contains("strict=val"));
+        assert!(header.contains("lax=val"));
+        assert!(header.contains("none_=val"));
+
+        // And a Strict cookie is visible to document.cookie the same way.
+        assert!(jar.get_js_visible_cookies(&origin).contains("strict=val"));
+    }
+
+    #[test]
     fn test_rejects_cross_site_domain() {
         // A response from evil.com must not be able to set a cookie for example.com.
         let jar = CookieJar::new();
